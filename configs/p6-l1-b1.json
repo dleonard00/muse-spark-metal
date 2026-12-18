@@ -1,0 +1,43 @@
+{
+  "name": "p6-l1-b1",
+  "base_url": "http://127.0.0.1:8085",
+  "model": "Muse-Spark-Open-816B-A42B-NVFP4",
+  "launch": [
+    "./ms",
+    "start",
+    "--mode",
+    "exact",
+    "--kv",
+    "bf16",
+    "--spec",
+    "off",
+    "--prefix-cache",
+    "--gemv-b1"
+  ],
+  "stop": [
+    "./ms",
+    "stop"
+  ],
+  "health_timeout_s": 360,
+  "concurrency": 1,
+  "prefill_lengths": [],
+  "extra_body": {
+    "reasoning_effort": "low"
+  },
+  "temperature": 0.6,
+  "max_tokens": 192,
+  "reps": 6,
+  "spec_panel": false,
+  "prefix_cache_test": false,
+  "remote_host": "mac-rank1",
+  "memory": {
+    "cap_gib": 420,
+    "max_swap_gib": 2.0,
+    "probe": [
+      "bash",
+      "tools/mem_macos.sh"
+    ],
+    "interval_s": 3
+  },
+  "require_ac": true
+}

@@ -1,0 +1,97 @@
+{
+  "name": "Muse-Spark-Open-816B-A42B-NVFP4 on 2x Apple M5 Ultra 512 GiB (TP=2, Phase 6)",
+  "bandwidth_gbs": 1981,
+  "peak_tflops": 241.4,
+  "mfu": 0.5,
+  "dense_gb": 35.892,
+  "experts_gb": 486.406,
+  "top_k": 8,
+  "n_experts": 256,
+  "lm_head_gb": 3.310,
+  "active_params_b": 42.0,
+  "attn_layers": 16,
+  "attn_heads": 128,
+  "head_dim": 64,
+  "extra_flops_per_token": 3087007744,
+  "kv_bytes_per_token": 65536,
+  "draft_layer_gb": 1.366,
+  "draft_head_gb": 0.030,
+  "spec": [
+    {"drafts": 0, "accept": 1.0},
+    {"drafts": 3, "accept": 2.9},
+    {"drafts": 7, "accept": 4.54},
+    {"drafts": 7, "accept": 5.0},
+    {"drafts": 7, "accept": 7.06}
+  ],
+  "contexts": [4096, 32768, 131072, 262144, 524288],
+  "concurrency": [1, 4],
+  "hardware": {
+    "nodes": 2,
+    "accelerator": "2x Apple M5 Ultra (TP=2, dual-rail TB5 RDMA)",
+    "measured_d2d_copy_gbs_per_node": 990.7,
+    "measured_d2d_copy_gbs_cluster": 1981.4,
+    "measured_nax_bf16_tflops_cluster": 241.4,
+    "measured_nax_fp8_tflops_cluster": 254.8,
+    "measured_nax_fp4_tflops_cluster": 247.7,
+    "rdma_allreduce_62l_ms": 1.49,
+    "memory_cap_gib_per_node": 420,
+    "gpu_working_set_gib_per_node": 480
+  },
+  "components_gb": {
+    "dense_attn_and_norms_bf16": 35.372,
+    "router_fp32": 0.520,
+    "experts_l0_l61_bf16_total": 51.540,
+    "experts_l1_60_nvfp4_total": 434.866,
+    "lm_head_bf16": 3.310,
+    "embed_tokens_bf16": 3.310,
+    "multimodal_vision_audio_bf16": 4.092,
+    "swa_46l_kv_ring_bf16_total": 0.403
+  },
+  "draft_variants": {
+    "dflash2_bf16": {
+      "description": "5L Qwen3 block-diffusion DFlash2 (BF16 weights, 1 parallel pass for K=7 drafts)",
+      "qwen3_linear_gb": 8.556,
+      "fc_gb": 0.671,
+      "conv_and_norms_gb": 0.336,
+      "body_per_cycle_gb": 9.564,
+      "candidate_selector_head_gb": 0.211,
+      "total_per_cycle_gb": 9.775,
+      "draft_layer_gb_amortized_k7": 1.366,
+      "draft_head_gb_amortized_k7": 0.030,
+      "wired_gib_per_node": 4.96
+    },
+    "dflash2_fp8": {
+      "description": "5L Qwen3 block-diffusion DFlash2 with FP8 E4M3 linear+fc weights (lossless target verify)",
+      "qwen3_linear_gb": 4.278,
+      "fc_gb": 0.336,
+      "conv_and_norms_gb": 0.336,
+      "body_per_cycle_gb": 4.950,
+      "candidate_selector_head_gb": 0.211,
+      "total_per_cycle_gb": 5.161,
+      "draft_layer_gb_amortized_k7": 0.707,
+      "draft_head_gb_amortized_k7": 0.030,
+      "wired_gib_per_node": 2.50
+    }
+  },
+  "precision_modes": {
+    "exact": {
+      "dense_gb": 35.892,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 54.402
+    },
+    "fp8_dense_opt_in": {
+      "dense_gb": 18.206,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 36.716
+    },
+    "nvfp4_dense_opt_in": {
+      "dense_gb": 10.220,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 28.730
+    }
+  },
+  "notes": "Exact tensor byte sizes read directly from safetensors headers of Muse-Spark-Open-816B-A42B-NVFP4 and Muse-Spark-Open-DFlash2. Top-level draft_layer_gb/draft_head_gb represent BF16 DFlash2 amortized over K=7 parallel block-diffusion drafts (7 * 1.396 = 9.77 GB/cycle). extra_flops_per_token accounts for 46 SWA-2048 layers (46 * 4 * 128 * 64 * 2048 = 3.087 GFLOPs/tok)."
+}

@@ -1,0 +1,35 @@
+# Build artifacts
+build/
+zig-out/
+.zig-cache/
+*.metallib
+*.dylib
+*.air
+*.o
+*.a
+
+# Python & caches
+.venv/
+tools/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tools/inference-optimisation-skill/
+
+# Runtime logs, caches, env & PID files
+logs/
+cache/
+.env
+*.pid
+*.log
+.DS_Store
+
+# Model weights & binary dumps
+*.safetensors
+*.bin
+*.gguf
+*.npz
+*.pt
+*.pth
+*.onnx
+results/*.bin

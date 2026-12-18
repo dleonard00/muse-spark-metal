@@ -1,0 +1,17 @@
+{
+  "name": "Muse-Spark-Open-816B-A42B-NVFP4 on 2x Apple M5 Ultra 512 GiB (TP=2)",
+  "bandwidth_gbs": 1981.4,
+  "tflops": 241.4,
+  "active_params_b": 42.0,
+  "components_gb": {
+    "attn_dense_bf16": 27.04,
+    "pre_post_expert_bf16": 8.32,
+    "router_fp32": 0.52,
+    "experts_l0_l61_bf16_active": 1.61,
+    "experts_l1_60_nvfp4_active": 13.59,
+    "lm_head_bf16": 3.31
+  },
+  "kv_bytes_per_token": 65536,
+  "memory_cap_gb": 960.0,
+  "weights_gb": 504.0
+}

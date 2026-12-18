@@ -1,0 +1,37 @@
+<|begin_of_text|><|start|>user<|message|>Refactor the following Rust function to avoid unnecessary allocations while preserving the exact behavior and docstrings, and output the complete revised file:
+
+```rust
+/// Computes normalized token frequency statistics for a streaming log parser.
+pub struct LogStats {
+    pub total_lines: usize,
+    pub error_lines: usize,
+    pub warning_lines: usize,
+    pub unique_modules: Vec<String>,
+}
+
+pub fn parse_log_chunk(lines: &[String]) -> LogStats {
+    let mut stats = LogStats {
+        total_lines: 0,
+        error_lines: 0,
+        warning_lines: 0,
+        unique_modules: Vec::new(),
+    };
+    for line in lines {
+        stats.total_lines += 1;
+        if line.contains("[ERROR]") {
+            stats.error_lines += 1;
+        } else if line.contains("[WARN]") {
+            stats.warning_lines += 1;
+        }
+        if let Some(start) = line.find("mod=") {
+            let rest = &line[start + 4..];
+            let end = rest.find(' ').unwrap_or(rest.len());
+            let module = rest[..end].to_string();
+            if !stats.unique_modules.contains(&module) {
+                stats.unique_modules.push(module);
+            }
+        }
+    }
+    stats
+}
+```<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>

@@ -1,0 +1,719 @@
+# THEORY.md — Measured Hardware Ceilings & Roofline Math
+
+Measured directly on `bottom` (`192.168.1.198`) and `mac-rank1` (`192.0.2.10`) via `./ms hw-bench` (2026-11-24, macOS 27.2.1, Xcode 27.2 Metal 4.1, zero background GPU load).
+
+## 1. Measured Hardware Ceilings
+
+| Metric | `bottom` (M5 Ultra) | `tops` (M5 Ultra) | Combined (TP=2) | Notes |
+|---|---:|---:|---:|---|
+| Physical RAM / GPU Working Set | 512 / 480 GiB | 512 / 480 GiB | 1,024 / 960 GiB | Max single `MTLBuffer`: `360.0 GiB` |
+| **GPU D2D Copy BW (2 GiB, grid-striped)** | **`990.7 GB/s`** | — | **`~1,981 GB/s`** | Contiguous single-die read saturates at ~342 GB/s → **kernels MUST stripe threadgroups across memory channels!** |
+| **Metal 4.1 NAX BF16×BF16→FP32 (`4096³`)** | **`120.8 TFLOPS`** | **`120.6 TFLOPS`** | **`241.4 TFLOPS`** | `1.14 ms` median |
+| **Metal 4.1 NAX FP16×FP16→FP32 (`4096³`)** | **`120.4 TFLOPS`** | **`120.3 TFLOPS`** | **`240.7 TFLOPS`** | `1.14 ms` median |
+| **Metal 4.1 NAX FP16×FP8 →FP32 (`4096³`)** | **`128.1 TFLOPS`** | **`126.7 TFLOPS`** | **`254.8 TFLOPS`** | `1.07 ms` median |
+| **Metal 4.1 NAX FP16×FP4 →FP32 (`4096³`)** | **`123.7 TFLOPS`** | **`124.0 TFLOPS`** | **`247.7 TFLOPS`** | `1.11 ms` median |
+| **RDMA Dual-Rail (`rdma_en13 + rdma_en4`) 4 KB** | `6.5 µs` | (peer) | `6.5 µs` | Zero-copy `MTLBuffer` wrap verified (`8 MiB` slot) |
+| **RDMA AllReduce BF16 16 KB (Attn `o_proj`)** | **`11.7 µs`** | (peer) | **`0.73 ms` / 62L** | Verified checksum `0x4040` |
+| **RDMA AllReduce BF16 64 KB (MoE `down`)** | **`12.3 µs`** | (peer) | **`0.76 ms` / 62L** | Verified checksum `0x4040` |
+| **RDMA AllReduce FP32 16 MiB (Prefill/Vis)** | **`1.985 ms`** | (peer) | **`8.45 GB/s` algbw** | `~16.9 GB/s` bidirectional wire BW across 2× TB5 |
+
+**Key Architectural Finding:** Total 62-layer TP=2 RDMA AllReduce latency per decode token is only **`1.49 ms/tok`** (`62 × (11.7 + 12.3) µs`), meaning decode performance is overwhelmingly dominated by unified-memory bandwidth (`991 GB/s/Mac`).
+
+## 2. Decode Bandwidth Ceilings (`Muse-Spark-Open-816B-A42B-NVFP4`)
+
+Using measured **`1,981 GB/s`** combined GPU bandwidth + **`1.49 ms`** RDMA overhead:
+
+| Mode / Speculative Regime | Bytes Read / Cycle | Eff. `GB / tok` | Raw BW Ceiling | **Practical Ceiling (w/ RDMA + Draft)** | Existing `muse-spark-vlm` Baseline |
+|---|---:|---:|---:|---:|---:|
+| **`--mode exact` (`B=1`, default)** | 54.39 GB | 54.39 GB | 36.4 tok/s | **~33–35 tok/s** | 20.3–21.2 tok/s |
+| **`--mode exact` + `DFlash2`/`DSpark` (`B=4`, `a=2.9`)** | ~90.8 GB | ~31.3 GB | 63.3 tok/s | **~55–62 tok/s** *(100% lossless)* | — |
+| **`--mode exact` + `DFlash2`/`DSpark` (`B=8`, `a=4.2–5.3`)** | ~126.3 GB | ~23.8–30.1 GB | 65.8–83.2 tok/s | **~60–78 tok/s** *(100% lossless)* | — |
+| **`--mode fp8` dense (`B=1`, opt-in)** | 34.00 GB | 34.00 GB | 58.3 tok/s | **~51–54 tok/s** | — |
+| **`--mode fp8` + `DFlash2`/`DSpark` (`B=8`, `a=4.2–5.3`)** | ~102.3 GB | ~19.3–24.4 GB | 81.2–102.6 tok/s | **~72–95 tok/s** | — |
+| **`--mode fp8`/`nvfp4` + Hybrid PLD (code/RAG)** | ~82–99 GB | ~12–18 GB | 110–165 tok/s | **~95–145+ tok/s** | — |
+
+## 3. Prefill Compute Ceiling
+- Active FLOPs/token ≈ `2 × 42B = 84 GFLOPs` (+ attention `4 × 62 × 8192 × pos`).
+- Combined Metal 4.1 NAX peak: `241.4 TFLOPS` (BF16) / `254.8 TFLOPS` (FP8) → 50% practical compute ceiling ≈ **`120.7 TFLOPS`**.
+- Short/medium cold prefill ceiling: `120,700 / 84 ≈ 1,437 tok/s` pure BF16 active GEMM, or **`~2,200–3,200 tok/s`** when MoE active tokens amortize across `B=1024..2048` chunks with NAX FP4/FP8 tiles (vs `muse-spark-vlm` baseline `693–802 tok/s`).
+
+## 4. KV Cache & 1M Context Budget (Per Mac Studio)
+- Weights (`exact`): `~252 GiB/Mac` (+ `~2.5–5 GiB/Mac` TP-sharded draft model).
+- 46 SWA-2048 layers (BF16 ring): `0.19 GiB/Mac`.
+- 16 full-attention NoPE layers at `1,048,576` tokens: **`32.0 GiB/Mac` (`bf16`)** | **`16.0 GiB/Mac` (`fp8`)** | **`8.5 GiB/Mac` (`q4`)**.
+- Total at **1M context in lossless BF16 KV**: **`~289 GiB / 480 GiB` working set** (~190 GiB free headroom/Mac).
+// Exact architectural constants for meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+// Verified directly from config.json and all 127 safetensors headers.
+
+pub const MODEL_NAME = "Muse-Spark-Open-816B-A42B-NVFP4";
+pub const DEFAULT_MODEL_DIR = "$HOME/models/Muse-Spark-Open-816B-A42B-NVFP4";
+pub const DEFAULT_PORT: u16 = 8085;
+
+// Language backbone
+pub const HIDDEN_SIZE: usize = 8192;
+pub const NUM_LAYERS: usize = 62;
+pub const VOCAB_SIZE: usize = 202048;
+pub const NUM_Q_HEADS: usize = 128;
+pub const NUM_KV_HEADS: usize = 16;
+pub const HEAD_DIM: usize = 64;
+pub const Q_DIM: usize = NUM_Q_HEADS * HEAD_DIM; // 8192
+pub const KV_DIM: usize = NUM_KV_HEADS * HEAD_DIM; // 1024
+pub const QKVG_DIM: usize = 2 * Q_DIM + 2 * KV_DIM; // 18432
+pub const SLIDING_WINDOW: usize = 2048;
+pub const MAX_POSITION_EMBEDDINGS: usize = 1_048_576;
+
+pub const ROPE_THETA: f32 = 500_000.0;
+pub const QK_SCALE_FACTOR: f32 = 5.4730064863875;
+pub const RMS_NORM_EPS: f32 = 1e-5;
+pub const POST_NORM_EPS: f32 = 1e-8;
+pub const RESIDUAL_GATE_TEMP: f32 = 0.3;
+pub const RESIDUAL_GATE_EPS: f32 = 1e-3;
+pub const OUTPUT_MULTIPLIER: f32 = 0.17677669529663687;
+pub const FINAL_LOGIT_SOFTCAP: f32 = 20.0;
+pub const ROUTER_SCORE_EPS: f32 = 1e-15;
+pub const ROUTED_SCALING_FACTOR: f32 = 1.0;
+
+// MoE geometry
+pub const MOE_HIDDEN_SIZE: usize = 4096;
+pub const MOE_INTERMEDIATE_SIZE: usize = 4096;
+pub const NUM_EXPERTS: usize = 256;
+pub const TOP_K: usize = 8;
+pub const NVFP4_GROUP_SIZE: usize = 16;
+
+// Special token IDs
+pub const BOS_TOKEN_ID: u32 = 200000;
+pub const EOS_TOKEN_ID_0: u32 = 200001; // <|end_of_text|>
+pub const EOM_TOKEN_ID: u32 = 200007;   // <|eom|> (does NOT stop generation!)
+pub const EOS_TOKEN_ID_1: u32 = 200008; // <|eot|>
+pub const PAD_TOKEN_ID: u32 = 200018;
+pub const AUDIO_TOKEN_ID: u32 = 200038; // <|audio|>
+pub const VIDEO_TOKEN_ID: u32 = 200091; // <|video|>
+pub const IMAGE_TOKEN_ID: u32 = 200092; // <|patch|>
+
+// Vision tower (BF16, Rank 0)
+pub const VISION_LAYERS: usize = 50;
+pub const VISION_HIDDEN: usize = 1536;
+pub const VISION_INTERMEDIATE: usize = 8960;
+pub const VISION_HEADS: usize = 16;
+pub const VISION_HEAD_DIM: usize = 96;
+pub const VISION_PATCH_SIZE: usize = 14;
+pub const VISION_TEMPORAL_PATCH: usize = 2;
+pub const VISION_MERGE_SIZE: usize = 2;
+pub const VISION_POS_GRID: usize = 32;
+pub const VISION_LN_EPS: f32 = 1e-5;
+pub const VISION_ROPE_THETA: f32 = 10_000.0;
+pub const VISION_OUT_HIDDEN: usize = 6144; // 1536 * 2 * 2
+pub const VISION_ADAPTER_HIDDEN: usize = 4096;
+pub const MAX_IMAGE_TOKENS: usize = 4096;
+pub const MAX_VIDEO_FRAME_TOKENS: usize = 256;
+pub const MAX_VIDEO_FRAMES: usize = 600;
+
+// Audio tower (BF16, Rank 0)
+pub const AUDIO_STAGES: usize = 4;
+pub const AUDIO_PATCH_SIZES = [4]usize{ 16, 6, 5, 4 };
+pub const AUDIO_HIDDEN_SIZES = [4]usize{ 256, 512, 1024, 2048 };
+pub const AUDIO_DEPTHS = [4]usize{ 2, 2, 2, 2 };
+pub const AUDIO_CONV_KERNEL: usize = 7;
+pub const AUDIO_SAMPLE_RATE: usize = 24_000;
+pub const AUDIO_SAMPLES_PER_TOKEN: usize = 1920; // 16 * 6 * 5 * 4
+pub const AUDIO_RMS_EPS: f32 = 1e-6;
+
+/// Returns true iff layer `l` (0..61) is a full-attention (NoPE) layer.
+/// Every 4th layer starting at 1 (1, 5, 9, ..., 57) plus layer 61 = 16 layers total.
+pub inline fn isFullAttentionLayer(l: usize) bool {
+    return (l % 4 == 1) or (l == NUM_LAYERS - 1);
+}
+
+/// Returns true iff layer `l` has BF16 (unquantized) experts in the official NVFP4 checkpoint.
+pub inline fn isBf16ExpertLayer(l: usize) bool {
+    return (l == 0) or (l == NUM_LAYERS - 1);
+}
+
+/// Returns true iff vision layer `l` (0..49) uses full attention (every 4th + last).
+pub inline fn isVisionFullAttentionLayer(l: usize) bool {
+    return ((l + 1) % 4 == 0) or (l == VISION_LAYERS - 1);
+}
+
+pub const PrecisionMode = enum {
+    exact, // Default: 100% official checkpoint (BF16 dense + NVFP4 L1-60 experts)
+    fp8,   // Opt-in: BF16 dense -> FP8 E4M3; L1-60 NVFP4 untouched
+    nvfp4, // Opt-in: BF16 dense -> NVFP4; L1-60 NVFP4 untouched
+};
+
+pub const KvMode = enum {
+    bf16, // Default: lossless BF16 global KV (32.2 GiB/Mac at 1M)
+    fp8,  // 16.2 GiB/Mac at 1M
+    q4,   // 8.7 GiB/Mac at 1M
+};
+
+const std = @import("std");
+test "layer schedules match config.json" {
+    var full_cnt: usize = 0;
+    for (0..NUM_LAYERS) |l| {
+        if (isFullAttentionLayer(l)) full_cnt += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 16), full_cnt);
+    try std.testing.expect(!isFullAttentionLayer(0));
+    try std.testing.expect(isFullAttentionLayer(1));
+    try std.testing.expect(isFullAttentionLayer(5));
+    try std.testing.expect(isFullAttentionLayer(61));
+}
+const std = @import("std");
+const metal = @import("metal.zig");
+const tiger = @import("tiger.zig");
+
+/// Default per-slab cap: 240 GiB (well within M5 Ultra's 360 GiB max_buffer_length
+/// and 480 GiB recommended working set).
+pub const DEFAULT_SLAB_BYTES: usize = 240 * 1024 * 1024 * 1024;
+
+/// Default GPU buffer alignment (256 bytes, optimal for Metal 4 argument table addresses).
+pub const DEFAULT_ALIGN: usize = 256;
+
+/// Apple Silicon unified-memory VM page size (16 KiB).
+pub const PAGE_ALIGN: usize = 16 * 1024;
+
+/// Fixed upper bound on slabs per arena (16 * 240 GiB = 3.84 TiB) so GpuArena
+/// never allocates heap memory internally.
+pub const MAX_SLABS: usize = 16;
+
+/// Contiguous view into a shared Metal slab with both CPU pointer and GPU address.
+pub const GpuSlice = struct {
+    host_ptr: [*]u8,
+    gpu_addr: u64,
+    size: usize,
+
+    pub const empty: GpuSlice = .{
+        .host_ptr = @ptrFromInt(DEFAULT_ALIGN),
+        .gpu_addr = 0,
+        .size = 0,
+    };
+
+    pub inline fn isEmpty(self: GpuSlice) bool {
+        return self.size == 0;
+    }
+
+    pub inline fn asBytes(self: GpuSlice) []u8 {
+        if (self.size == 0) return &.{};
+        return self.host_ptr[0..self.size];
+    }
+
+    pub inline fn asConstBytes(self: GpuSlice) []const u8 {
+        if (self.size == 0) return &.{};
+        return self.host_ptr[0..self.size];
+    }
+
+    pub inline fn asSlice(self: GpuSlice, comptime T: type) []T {
+        if (self.size == 0) return &.{};
+        tiger.assertAlways(self.size % @sizeOf(T) == 0, "GpuSlice.asSlice size must be multiple of element size");
+        tiger.assertAlways(@intFromPtr(self.host_ptr) % @alignOf(T) == 0, "GpuSlice.asSlice host_ptr misaligned");
+        const typed: [*]T = @ptrCast(@alignCast(self.host_ptr));
+        return typed[0 .. self.size / @sizeOf(T)];
+    }
+
+    pub inline fn asConstSlice(self: GpuSlice, comptime T: type) []const T {
+        if (self.size == 0) return &.{};
+        tiger.assertAlways(self.size % @sizeOf(T) == 0, "GpuSlice.asConstSlice size must be multiple of element size");
+        tiger.assertAlways(@intFromPtr(self.host_ptr) % @alignOf(T) == 0, "GpuSlice.asConstSlice host_ptr misaligned");
+        const typed: [*]const T = @ptrCast(@alignCast(self.host_ptr));
+        return typed[0 .. self.size / @sizeOf(T)];
+    }
+
+    /// Returns a zero-copy sub-range of this slice (e.g. for dynamic row-parallel slicing or per-expert indexing).
+    pub inline fn subslice(self: GpuSlice, byte_offset: usize, byte_len: usize) GpuSlice {
+        tiger.assertAlways(byte_offset <= self.size and byte_len <= self.size - byte_offset, "GpuSlice.subslice out of bounds");
+        if (byte_len == 0) return GpuSlice.empty;
+        return .{
+            .host_ptr = self.host_ptr + byte_offset,
+            .gpu_addr = self.gpu_addr + @as(u64, byte_offset),
+            .size = byte_len,
+        };
+    }
+};
+
+/// Pure-CPU dry-run planner that simulates GpuArena slab splitting and alignment
+/// identically so exact Metal slabs can be pre-allocated up front with zero post-init allocations.
+pub const BudgetPlan = struct {
+    slab_used: [MAX_SLABS]usize = @splat(0),
+    num_slabs: usize = 0,
+    max_slab_bytes: usize = DEFAULT_SLAB_BYTES,
+    payload_bytes: usize = 0,
+    alloc_count: usize = 0,
+
+    pub fn init(max_slab_bytes: usize) BudgetPlan {
+        const cap = if (max_slab_bytes == 0) DEFAULT_SLAB_BYTES else max_slab_bytes;
+        tiger.assertAlways(cap >= PAGE_ALIGN, "max_slab_bytes must be >= 16 KiB");
+        tiger.assertAlways((cap & (PAGE_ALIGN - 1)) == 0, "max_slab_bytes must be 16 KiB page-aligned");
+        return .{ .max_slab_bytes = cap };
+    }
+
+    pub fn reserve(self: *BudgetPlan, bytes: usize, alignment: usize) void {
+        if (bytes == 0) return;
+        const al = if (alignment == 0) DEFAULT_ALIGN else alignment;
+        tiger.assertAlways(al != 0 and (al & (al - 1)) == 0, "BudgetPlan alignment must be power of 2");
+        tiger.assertAlways(al <= PAGE_ALIGN, "BudgetPlan alignment must be <= 16 KiB");
+        tiger.assertAlways(bytes <= self.max_slab_bytes, "Single allocation exceeds max_slab_bytes");
+
+        if (self.num_slabs == 0) {
+            self.num_slabs = 1;
+            self.slab_used[0] = 0;
+        }
+
+        var cur = self.num_slabs - 1;
+        var off = tiger.alignUp(self.slab_used[cur], al);
+        if (off + bytes > self.max_slab_bytes) {
+            tiger.assertAlways(self.num_slabs < MAX_SLABS, "BudgetPlan exceeded MAX_SLABS");
+            cur = self.num_slabs;
+            self.num_slabs += 1;
+            self.slab_used[cur] = 0;
+            off = 0;
+        }
+
+        self.slab_used[cur] = off + bytes;
+        self.payload_bytes += bytes;
+        self.alloc_count += 1;
+    }
+
+    pub fn reserveDefault(self: *BudgetPlan, bytes: usize) void {
+        self.reserve(bytes, DEFAULT_ALIGN);
+    }
+
+    /// Page-rounded Metal buffer capacity for slab `idx`.
+    pub fn slabCapacity(self: *const BudgetPlan, idx: usize) usize {
+        tiger.assertAlways(idx < self.num_slabs, "BudgetPlan.slabCapacity index out of bounds");
+        const raw = self.slab_used[idx];
+        if (raw == 0) return PAGE_ALIGN;
+        const rounded = tiger.alignUp(raw, PAGE_ALIGN);
+        return @min(rounded, self.max_slab_bytes);
+    }
+
+    /// Total unified-memory bytes across all Metal slabs.
+    pub fn totalSlabBytes(self: *const BudgetPlan) usize {
+        var total: usize = 0;
+        for (0..self.num_slabs) |i| {
+            total += self.slabCapacity(i);
+        }
+        return total;
+    }
+};
+
+pub const Slab = struct {
+    buf: metal.Buffer,
+    base_host: [*]u8,
+    base_gpu: u64,
+    capacity: usize,
+    used: usize,
+};
+
+/// Unified-memory Metal bump arena managing 1..N `storageModeShared` slabs
+/// (each capped at `max_slab_bytes`, default 240 GiB).
+///
+/// All Metal buffer allocations occur exclusively during `init*`; `alloc()` performs
+/// zero OS/Metal/heap allocations.
+pub const GpuArena = struct {
+    slabs: [MAX_SLABS]Slab = undefined,
+    num_slabs: usize = 0,
+    cur_slab: usize = 0,
+    max_slab_bytes: usize = DEFAULT_SLAB_BYTES,
+    total_capacity: usize = 0,
+    total_used: usize = 0,
+    alloc_count: usize = 0,
+    committed: bool = false,
+
+    /// Pre-allocates exact Metal slabs matching a dry-run `BudgetPlan`.
+    pub fn initFromPlan(ctx: *metal.Context, plan: *const BudgetPlan) !GpuArena {
+        var arena = GpuArena{
+            .max_slab_bytes = plan.max_slab_bytes,
+        };
+        errdefer arena.deinit(ctx);
+
+        for (0..plan.num_slabs) |i| {
+            const cap = plan.slabCapacity(i);
+            tiger.assertAlways(cap > 0 and cap <= plan.max_slab_bytes, "Invalid planned slab capacity");
+            const buf = try ctx.allocBuf(cap);
+            const host = buf.contents();
+            const gpu = buf.gpuAddr();
+            tiger.assertAlways((@intFromPtr(host) & (DEFAULT_ALIGN - 1)) == 0, "Metal slab host_ptr not 256B aligned");
+            tiger.assertAlways((gpu & (DEFAULT_ALIGN - 1)) == 0, "Metal slab gpu_addr not 256B aligned");
+
+            arena.slabs[arena.num_slabs] = .{
+                .buf = buf,
+                .base_host = host,
+                .base_gpu = gpu,
+                .capacity = cap,
+                .used = 0,
+            };
+            arena.num_slabs += 1;
+            arena.total_capacity += cap;
+        }
+        return arena;
+    }
+
+    /// Pre-allocates 1..N slabs covering `total_bytes`, each capped at `max_slab_bytes`
+    /// (pass 0 for `DEFAULT_SLAB_BYTES` = 240 GiB).
+    pub fn init(ctx: *metal.Context, total_bytes: usize, max_slab_bytes: usize) !GpuArena {
+        const cap = if (max_slab_bytes == 0) DEFAULT_SLAB_BYTES else max_slab_bytes;
+        tiger.assertAlways(cap >= PAGE_ALIGN and (cap & (PAGE_ALIGN - 1)) == 0, "max_slab_bytes must be 16 KiB aligned");
+
+        var plan = BudgetPlan.init(cap);
+        var rem = total_bytes;
+        while (rem > 0) {
+            const chunk = @min(rem, cap);
+            tiger.assertAlways(plan.num_slabs < MAX_SLABS, "GpuArena.init exceeded MAX_SLABS");
+            plan.slab_used[plan.num_slabs] = chunk;
+            plan.num_slabs += 1;
+            rem -= chunk;
+        }
+        return initFromPlan(ctx, &plan);
+    }
+
+    pub fn deinit(self: *GpuArena, ctx: *metal.Context) void {
+        for (0..self.num_slabs) |i| {
+            ctx.freeBuf(self.slabs[i].buf);
+        }
+        self.num_slabs = 0;
+        self.cur_slab = 0;
+        self.total_capacity = 0;
+        self.total_used = 0;
+        self.alloc_count = 0;
+        self.committed = false;
+    }
+
+    /// Bump-allocates `bytes` aligned to `alignment` (0 -> `DEFAULT_ALIGN` = 256 bytes).
+    /// Zero post-init allocations: panics via TigerStyle assertion if slabs are exhausted.
+    pub fn alloc(self: *GpuArena, bytes: usize, alignment: usize) GpuSlice {
+        if (bytes == 0) return GpuSlice.empty;
+
+        const al = if (alignment == 0) DEFAULT_ALIGN else alignment;
+        tiger.assertAlways(al != 0 and (al & (al - 1)) == 0, "GpuArena.alloc alignment must be power of 2");
+        tiger.assertAlways(al <= PAGE_ALIGN, "GpuArena.alloc alignment must be <= 16 KiB");
+        tiger.assertAlways(self.num_slabs > 0, "GpuArena.alloc called on empty arena");
+
+        while (true) {
+            tiger.assertAlways(self.cur_slab < self.num_slabs, "GpuArena exhausted all pre-allocated slabs");
+            const slab = &self.slabs[self.cur_slab];
+            const off = tiger.alignUp(slab.used, al);
+            if (off + bytes <= slab.capacity) {
+                const host = slab.base_host + off;
+                const gpu = slab.base_gpu + @as(u64, off);
+                tiger.assertAlways((@intFromPtr(host) & (al - 1)) == 0, "GpuArena host_ptr alignment violated");
+                tiger.assertAlways((gpu & (al - 1)) == 0, "GpuArena gpu_addr alignment violated");
+
+                slab.used = off + bytes;
+                self.total_used += bytes;
+                self.alloc_count += 1;
+                return .{
+                    .host_ptr = host,
+                    .gpu_addr = gpu,
+                    .size = bytes,
+                };
+            }
+            self.cur_slab += 1;
+        }
+    }
+
+    /// Convenience wrapper using `DEFAULT_ALIGN` (256 bytes).
+    pub fn allocDefault(self: *GpuArena, bytes: usize) GpuSlice {
+        return self.alloc(bytes, DEFAULT_ALIGN);
+    }
+
+    /// Commits all arena slabs into the Metal 4 residency set.
+    pub fn commit(self: *GpuArena, ctx: *metal.Context) !void {
+        try ctx.commitResidency();
+        self.committed = true;
+    }
+
+    /// Resets bump cursors to 0 without freeing slabs (useful for scratch/activation arenas).
+    pub fn reset(self: *GpuArena) void {
+        for (0..self.num_slabs) |i| {
+            self.slabs[i].used = 0;
+        }
+        self.cur_slab = 0;
+        self.total_used = 0;
+        self.alloc_count = 0;
+    }
+};
+
+test "BudgetPlan multi-slab splitting and alignment" {
+    const cap: usize = 64 * 1024; // 64 KiB test slab cap
+    var plan = BudgetPlan.init(cap);
+
+    plan.reserve(300, 256);
+    try std.testing.expectEqual(@as(usize, 1), plan.num_slabs);
+    try std.testing.expectEqual(@as(usize, 300), plan.slab_used[0]);
+
+    plan.reserve(100, 256);
+    try std.testing.expectEqual(@as(usize, 512 + 100), plan.slab_used[0]);
+
+    // Allocation that overflows slab 0 must advance to slab 1
+    plan.reserve(64 * 1024, 256);
+    try std.testing.expectEqual(@as(usize, 2), plan.num_slabs);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), plan.slab_used[1]);
+    try std.testing.expectEqual(@as(usize, 16 * 1024), plan.slabCapacity(0));
+    try std.testing.expectEqual(@as(usize, 64 * 1024), plan.slabCapacity(1));
+    try std.testing.expectEqual(@as(usize, 80 * 1024), plan.totalSlabBytes());
+    try std.testing.expectEqual(@as(usize, 300 + 100 + 64 * 1024), plan.payload_bytes);
+}
+
+test "GpuSlice subslice and typed views" {
+    var backing: [512]u8 align(256) = @splat(0);
+    const s = GpuSlice{
+        .host_ptr = &backing,
+        .gpu_addr = 0x1000_0000,
+        .size = 512,
+    };
+    const f32s = s.asSlice(f32);
+    try std.testing.expectEqual(@as(usize, 128), f32s.len);
+    f32s[64] = 3.25;
+
+    const sub = s.subslice(256, 256);
+    try std.testing.expectEqual(@as(u64, 0x1000_0100), sub.gpu_addr);
+    try std.testing.expectEqual(@as(f32, 3.25), sub.asConstSlice(f32)[0]);
+    try std.testing.expect(GpuSlice.empty.isEmpty());
+    try std.testing.expectEqual(@as(usize, 0), GpuSlice.empty.asBytes().len);
+}
+#ifndef MUSE_SPARK_COMMON_METAL
+#define MUSE_SPARK_COMMON_METAL
+#include <metal_stdlib>
+
+using namespace metal;
+
+// ============================================================================
+// common.metal — Shared FP4/FP8 math, reductions, activations & striping
+// ============================================================================
+
+// Exact FP4 E2M1 lookup table (nibbles 0..15; sign in bit 3, exp in [2:1], mant in [0])
+constant constexpr float FP4_LUT[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+inline float fp4_e2m1_to_float(uint nibble) {
+    return FP4_LUT[nibble & 0xFu];
+}
+
+// Exact FP8 E4M3FN decode (immune to FP16 FTZ under -ffast-math):
+//   exp == 0: (-1)^s * m * 2^-9
+//   exp >  0: (-1)^s * (1 + m/8) * 2^(exp - 7)
+inline float fp8_e4m3_to_float(uchar b) {
+    uint s = (uint)(b & 0x80u) << 24;
+    uint mag = (uint)(b & 0x7Fu);
+    uint e = mag >> 3;
+    uint m = mag & 0x7u;
+    float normal = as_type<float>(s | ((e + 120u) << 23) | (m << 20));
+    float sub = as_type<float>(s | as_type<uint>((float)m * (1.0f / 512.0f)));
+    return (e == 0u) ? sub : normal;
+}
+
+// Exact FP8 E4M3FN encode (clamps to +/-448.0, never emits E4M3FN NaN 0x7F/0xFF)
+inline uchar float_to_fp8_e4m3(float x) {
+    uint bits = as_type<uint>(x);
+    uchar sign = (uchar)((bits >> 24) & 0x80u);
+    float ax = fabs(x);
+    if (ax >= 448.0f) {
+        return (uchar)(sign | 0x7Eu);
+    }
+    if (ax < (1.0f / 64.0f)) {
+        uint q = (uint)rint(ax * 512.0f);
+        // q == 8 becomes e=1, m=0 -> 0x08 naturally
+        return (uchar)(sign | (uchar)q);
+    }
+    uint fb = as_type<uint>(ax);
+    int exp = (int)((fb >> 23) & 0xFFu) - 127;
+    uint mant23 = fb & 0x7FFFFFu;
+    uint mant3 = (mant23 + 0x7FFFFu + ((mant23 >> 20) & 1u)) >> 20;
+    if (mant3 == 8u) {
+        mant3 = 0u;
+        exp += 1;
+    }
+    int e4 = exp + 7;
+    if (e4 > 15 || (e4 == 15 && mant3 > 6u)) {
+        e4 = 15;
+        mant3 = 6u;
+    }
+    return (uchar)(sign | (uchar)((e4 << 3) | (int)mant3));
+}
+
+// Dot product of 8 FP32 activations with 4 packed NVFP4 bytes (low nibble = even col)
+inline float nvfp4_dot8_u32(uint packed32, const thread float* x) {
+    float s = 0.0f;
+    s = fma(FP4_LUT[ packed32        & 0xFu], x[0], s);
+    s = fma(FP4_LUT[(packed32 >>  4) & 0xFu], x[1], s);
+    s = fma(FP4_LUT[(packed32 >>  8) & 0xFu], x[2], s);
+    s = fma(FP4_LUT[(packed32 >> 12) & 0xFu], x[3], s);
+    s = fma(FP4_LUT[(packed32 >> 16) & 0xFu], x[4], s);
+    s = fma(FP4_LUT[(packed32 >> 20) & 0xFu], x[5], s);
+    s = fma(FP4_LUT[(packed32 >> 24) & 0xFu], x[6], s);
+    s = fma(FP4_LUT[(packed32 >> 28) & 0xFu], x[7], s);
+    return s;
+}
+
+// Unpack 8 BF16 elements from a 16-byte ulong2 load into float[8]
+inline void unpack_bf16x8(ulong2 raw, thread float* out) {
+    bfloat4 lo = as_type<bfloat4>(raw.x);
+    bfloat4 hi = as_type<bfloat4>(raw.y);
+    out[0] = (float)lo.x;
+    out[1] = (float)lo.y;
+    out[2] = (float)lo.z;
+    out[3] = (float)lo.w;
+    out[4] = (float)hi.x;
+    out[5] = (float)hi.y;
+    out[6] = (float)hi.z;
+    out[7] = (float)hi.w;
+}
+
+// Unpack 4 BF16 elements from an 8-byte ushort4 load into float4
+inline float4 unpack_bf16x4(ushort4 raw) {
+    bfloat4 v = as_type<bfloat4>(raw);
+    return float4((float)v.x, (float)v.y, (float)v.z, (float)v.w);
+}
+
+// Activations (precise exp to preserve parity under -ffast-math)
+inline float sigmoid_f32(float x) {
+    return 1.0f / (1.0f + metal::precise::exp(-x));
+}
+
+inline float stable_sigmoid_f32(float x) {
+    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    return (x < 0.0f) ? y : (1.0f - y);
+}
+
+inline float silu_f32(float x) {
+    return x / (1.0f + metal::precise::exp(-x));
+}
+
+inline float softcap_f32(float v, float cap) {
+    if (cap <= 0.0f) return v;
+    float x = clamp(v / cap, -20.0f, 20.0f);
+    return metal::precise::tanh(x) * cap;
+}
+
+// Threadgroup reduction sum (exact port of mlx_vlm/kernels/_common.py)
+template <int TG>
+inline float block_sum(float v, threadgroup float* buf, uint lane, uint sg) {
+    v = simd_sum(v);
+    if (TG > 32) {
+        if (lane == 0u) {
+            buf[sg] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v = simd_sum(lane < (uint)(TG / 32) ? buf[lane] : 0.0f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return v;
+}
+
+template <int TG>
+inline float block_sum_once(float v, threadgroup float* buf, uint lane, uint sg) {
+    v = simd_sum(v);
+    if (TG > 32) {
+        if (lane == 0u) {
+            buf[sg] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        v = simd_sum(lane < (uint)(TG / 32) ? buf[lane] : 0.0f);
+    }
+    return v;
+}
+
+// M5 Ultra multi-die UltraFusion memory-controller striping bijection.
+// Spreads consecutive threadgroups across 32 strided row bands of [0, num_tiles)
+// so both memory dies stay saturated while every SIMD group preserves 100% coalesced K bursts.
+inline uint stripe_tile_id(uint tgid, uint num_tiles) {
+    constexpr uint S = 32u;
+    if (num_tiles <= S) return tgid;
+    uint q = num_tiles / S;
+    uint r = num_tiles - q * S;
+    uint col = tgid % S;
+    uint row = tgid / S;
+    return col * q + min(col, r) + row;
+}
+
+// KV cache quantization modes
+enum : uint {
+    KV_MODE_BF16 = 0u,
+    KV_MODE_FP8  = 1u,
+    KV_MODE_Q4   = 2u
+};
+
+// Helper: load one KV head vector (D=64) across 32 SIMD lanes (2 dims/lane: lane & lane+32)
+inline void load_kv_head_d64(
+    device const uchar* kv_buf,
+    device const half2* kv_scales,
+    uint64_t head_slot_idx,
+    uint kv_mode,
+    uint lane,
+    thread float& v0,
+    thread float& v1
+) {
+    if (kv_mode == KV_MODE_BF16) {
+        device const bfloat* ptr = (device const bfloat*)kv_buf + head_slot_idx * 64ull;
+        v0 = (float)ptr[lane];
+        v1 = (float)ptr[lane + 32u];
+    } else if (kv_mode == KV_MODE_FP8) {
+        device const uchar* ptr = kv_buf + head_slot_idx * 64ull;
+        v0 = fp8_e4m3_to_float(ptr[lane]);
+        v1 = fp8_e4m3_to_float(ptr[lane + 32u]);
+    } else {
+        // KV_MODE_Q4: 32 packed bytes per head, byte[lane] = q(lane) | (q(lane+32) << 4)
+        device const uchar* ptr = kv_buf + head_slot_idx * 32ull;
+        uchar p = ptr[lane];
+        half2 sc = kv_scales[head_slot_idx];
+        float s = (float)sc.x;
+        float b = (float)sc.y;
+        v0 = fma(s, (float)(p & 0xFu), b);
+        v1 = fma(s, (float)(p >> 4), b);
+    }
+}
+
+// Helper: store one KV head vector (D=64) across 32 SIMD lanes (2 dims/lane: lane & lane+32)
+inline void store_kv_head_d64(
+    device uchar* kv_buf,
+    device half2* kv_scales,
+    uint64_t head_slot_idx,
+    uint kv_mode,
+    uint lane,
+    float v0,
+    float v1
+) {
+    if (kv_mode == KV_MODE_BF16) {
+        device bfloat* ptr = (device bfloat*)kv_buf + head_slot_idx * 64ull;
+        ptr[lane] = (bfloat)v0;
+        ptr[lane + 32u] = (bfloat)v1;
+    } else if (kv_mode == KV_MODE_FP8) {
+        device uchar* ptr = kv_buf + head_slot_idx * 64ull;
+        ptr[lane] = float_to_fp8_e4m3(v0);
+        ptr[lane + 32u] = float_to_fp8_e4m3(v1);
+    } else {
+        float mn = simd_min(min(v0, v1));
+        float mx = simd_max(max(v0, v1));
+        float range = mx - mn;
+        float scale = range * (1.0f / 15.0f);
+        float inv_scale = (range > 1e-12f) ? (15.0f / range) : 0.0f;
+        uint q0 = (uint)clamp(rint((v0 - mn) * inv_scale), 0.0f, 15.0f);
+        uint q1 = (uint)clamp(rint((v1 - mn) * inv_scale), 0.0f, 15.0f);
+        device uchar* ptr = kv_buf + head_slot_idx * 32ull;
+        ptr[lane] = (uchar)(q0 | (q1 << 4));
+        if (lane == 0u) {
+            kv_scales[head_slot_idx] = half2((half)scale, (half)mn);
+        }
+    }
+}
+
+#endif // MUSE_SPARK_COMMON_METAL
+# muse-spark-metal — Optimization Plan & Experiment Ledger
+
+**Target:** `meta-models/Muse-Spark-Open-816B-A42B-NVFP4` (all modalities: text, image, video, audio) across 2× Apple M5 Ultra 512 GiB Mac Studios (`bottom` + `mac-rank1`) over dual Thunderbolt 5 RDMA (`rdma_en13` + `rdma_en4`).
+**Reference Resources:**
+- Meta Cookbook: https://dev.meta.ai/docs/cookbook/muse-spark-open-mac
+- Model Checkpoint: https://huggingface.co/meta-models/Muse-Spark-Open-816B-A42B-NVFP4
+- Baseline Server: `$HOME/ai/muse-spark-vlm` (`mlx-vlm 0.8.0` distributed TP=2 over `jaccl`)
+- Methodology: `sybil-solutions/inference-optimisation-skill` (vendored in `tools/inference-optimisation-skill/`)
+- Engine Architecture Inspiration: `tensorfish/squid5090`
+
+**Default Precision:** `--mode exact` (100% official checkpoint precision, never below NVFP4; `--mode fp8` opt-in for BF16 dense projections only).
+
+## Status
+- Phase 0: Initializing repository, toolchain (`zig 0.17.1`), skill harness, and hardware ceilings (`THEORY.md`).
+
+## Experiment Log
+*(Populated strictly one lever at a time with interleaved Control → Candidate → Control runs and verdicts.)*

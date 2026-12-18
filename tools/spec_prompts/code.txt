@@ -1,0 +1,1 @@
+<|begin_of_text|><|start|>user<|message|>Write a complete, well-typed Python implementation of an LRU cache using a doubly linked list and hash map with O(1) get and put operations, including unit tests covering eviction, updates, and capacity 1.<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>

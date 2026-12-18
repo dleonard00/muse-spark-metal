@@ -1,0 +1,155 @@
+{
+  "name": "Muse-Spark-Open-816B-A42B-NVFP4 on 2x Apple M5 Ultra 512 GiB (TP=2, Phase 7 — FP8 DFlash2 Locked Baseline)",
+  "bandwidth_gbs": 1981,
+  "peak_tflops": 241.4,
+  "mfu": 0.5,
+  "dense_gb": 35.892,
+  "experts_gb": 486.406,
+  "top_k": 8,
+  "n_experts": 256,
+  "lm_head_gb": 3.310,
+  "active_params_b": 42.0,
+  "attn_layers": 16,
+  "attn_heads": 128,
+  "head_dim": 64,
+  "extra_flops_per_token": 3087007744,
+  "kv_bytes_per_token": 65536,
+  "draft_layer_gb": 0.707,
+  "draft_head_gb": 0.030,
+  "spec": [
+    {"drafts": 0, "accept": 1.0},
+    {"drafts": 3, "accept": 2.9},
+    {"drafts": 7, "accept": 4.54},
+    {"drafts": 7, "accept": 5.0},
+    {"drafts": 7, "accept": 7.06},
+    {"drafts": 11, "accept": 3.8},
+    {"drafts": 11, "accept": 5.8}
+  ],
+  "contexts": [2048, 4096, 32768, 131072, 262144, 524288],
+  "concurrency": [1, 4],
+  "hardware": {
+    "nodes": 2,
+    "accelerator": "2x Apple M5 Ultra (TP=2, dual-rail TB5 RDMA)",
+    "measured_d2d_copy_gbs_per_node": 990.7,
+    "measured_d2d_copy_gbs_cluster": 1981.4,
+    "measured_nax_bf16_tflops_cluster": 241.4,
+    "measured_nax_fp8_tflops_cluster": 254.8,
+    "measured_nax_fp4_tflops_cluster": 247.7,
+    "rdma_allreduce_62l_ms": 1.49,
+    "rdma_allreduce_16mib_ms": 1.985,
+    "rdma_algbw_gbs": 8.45,
+    "memory_cap_gib_per_node": 420,
+    "gpu_working_set_gib_per_node": 480
+  },
+  "components_gb": {
+    "dense_attn_and_norms_bf16": 35.372,
+    "router_fp32": 0.520,
+    "experts_l0_l61_bf16_total": 51.540,
+    "experts_l1_60_nvfp4_total": 434.866,
+    "lm_head_bf16": 3.310,
+    "embed_tokens_bf16": 3.310,
+    "multimodal_vision_audio_bf16": 4.092,
+    "swa_46l_kv_ring_bf16_total": 0.403
+  },
+  "draft_variants": {
+    "dflash2_bf16": {
+      "description": "5L Qwen3 block-diffusion DFlash2 (BF16 weights, 1 parallel pass for K=7 drafts)",
+      "qwen3_linear_gb": 8.556,
+      "fc_gb": 0.671,
+      "conv_and_norms_gb": 0.336,
+      "body_per_cycle_gb": 9.564,
+      "candidate_selector_head_gb": 0.211,
+      "total_per_cycle_gb": 9.775,
+      "draft_layer_gb_amortized_k7": 1.366,
+      "draft_head_gb_amortized_k7": 0.030,
+      "wired_gib_per_node": 4.96
+    },
+    "dflash2_fp8": {
+      "description": "5L Qwen3 block-diffusion DFlash2 with FP8 E4M3 linear+fc weights (Phase 6/7 locked lossless default)",
+      "qwen3_linear_gb": 4.278,
+      "fc_gb": 0.336,
+      "conv_and_norms_gb": 0.336,
+      "body_per_cycle_gb": 4.950,
+      "candidate_selector_head_gb": 0.211,
+      "total_per_cycle_gb": 5.161,
+      "draft_layer_gb_amortized_k7": 0.707,
+      "draft_head_gb_amortized_k7": 0.030,
+      "wired_gib_per_node": 2.50
+    }
+  },
+  "phase7_regimes": {
+    "c4_batched_spec_k3": {
+      "description": "c4 continuous-batched speculative verify (K=3 drafts/stream, B_total=4*(3+1)=16, FP8 DFlash2)",
+      "concurrency": 4,
+      "drafts_per_stream": 3,
+      "b_total": 16,
+      "accept_per_stream": 2.90,
+      "draft_variant": "dflash2_fp8",
+      "shared_draft_cycle_gb": 5.161,
+      "expert_union_fraction_iid": 0.3983,
+      "expected_experts_iid": 101.97,
+      "verify_weights_gb": 232.94,
+      "rdma_step_ms": 1.64
+    },
+    "c1_tree12_2branch_t06": {
+      "description": "c1 12-node 2-branch lossless DFlash2 tree verify (T=0.6 stochastic, drafts=11, B_verify=12, FP8 DFlash2)",
+      "concurrency": 1,
+      "drafts": 11,
+      "b_verify": 12,
+      "accept": 3.8,
+      "temperature": 0.6,
+      "draft_variant": "dflash2_fp8",
+      "actual_single_pass_draft_gb": 5.161,
+      "expert_union_fraction_iid": 0.3168,
+      "expected_experts_iid": 81.10,
+      "verify_weights_gb": 193.29,
+      "rdma_step_ms": 1.64
+    },
+    "c1_tree12_2branch_t00": {
+      "description": "c1 12-node 2-branch lossless DFlash2 tree verify (T=0.0 greedy, drafts=11, B_verify=12, FP8 DFlash2)",
+      "concurrency": 1,
+      "drafts": 11,
+      "b_verify": 12,
+      "accept": 5.8,
+      "temperature": 0.0,
+      "draft_variant": "dflash2_fp8",
+      "actual_single_pass_draft_gb": 5.161,
+      "expert_union_fraction_iid": 0.3168,
+      "expected_experts_iid": 81.10,
+      "verify_weights_gb": 193.29,
+      "rdma_step_ms": 1.64
+    },
+    "prefill_b2048_overlapped_rdma": {
+      "description": "B=2048 cold prefill chunk with overlapped dual-rail TB5 RDMA AllReduce (BF16 32 MiB/sync)",
+      "chunk_tokens": 2048,
+      "bf16_allreduce_mib_per_sync": 32.0,
+      "syncs_per_chunk": 124,
+      "unoverlapped_rdma_ms": 492.3,
+      "rdma_overlap_efficiency": 0.80,
+      "residual_exposed_rdma_ms": 98.5,
+      "nax_bf16_practical_tflops": 120.7,
+      "nax_fp8_practical_tflops": 127.4
+    }
+  },
+  "precision_modes": {
+    "exact": {
+      "dense_gb": 35.892,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 54.402
+    },
+    "fp8_dense_opt_in": {
+      "dense_gb": 18.206,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 36.716
+    },
+    "nvfp4_dense_opt_in": {
+      "dense_gb": 10.220,
+      "experts_gb": 486.406,
+      "lm_head_gb": 3.310,
+      "active_b1_gb": 28.730
+    }
+  },
+  "notes": "Phase 7 ceiling model extending configs/ceiling-muse-phase6.json with locked FP8 DFlash2 draft baseline (draft_layer_gb=0.707, draft_head_gb=0.030 => 5.16 GB/cycle at K=7), c4 batched speculative verify (K=3, B_total=16, accept=2.90), c1 12-node 2-branch lossless tree verify (drafts=11, accept=3.8 at T=0.6 and accept=5.8 at T=0.0), and B=2048 cold prefill with overlapped RDMA. Remember vendored ceiling.py multiplies n>1 aggregate decode by an extra factor of n (true physical c4 aggregate = ceiling.py / 4). Also note that DFlash2 block-diffusion runs 1 single B=8 pass (5.161 GB) even for 12-node trees (branches are CPU CandidateSelector work) and shares its 5.161 GB weights across c4 batched streams, whereas ceiling.py linearly scales draft bytes by drafts*n."
+}

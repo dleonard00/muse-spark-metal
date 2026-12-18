@@ -1,0 +1,54 @@
+{
+  "name": "p7-l7-radix-draft-cache",
+  "base_url": "http://127.0.0.1:8085",
+  "model": "Muse-Spark-Open-816B-A42B-NVFP4",
+  "launch": [
+    "./ms",
+    "start",
+    "--mode",
+    "exact",
+    "--kv",
+    "bf16",
+    "--spec",
+    "dflash2",
+    "--draft-mode",
+    "fp8",
+    "--moe-decode-v2",
+    "--nax-v2",
+    "--flash-prefill-v2",
+    "--prefix-cache",
+    "--paged-kv",
+    "--max-batch",
+    "4",
+    "--radix-draft-cache"
+  ],
+  "stop": [
+    "./ms",
+    "stop"
+  ],
+  "health_timeout_s": 360,
+  "concurrency": 4,
+  "prefill_lengths": [
+    4096,
+    32768
+  ],
+  "extra_body": {
+    "reasoning_effort": "low"
+  },
+  "temperature": 0.6,
+  "max_tokens": 512,
+  "reps": 6,
+  "spec_panel": true,
+  "prefix_cache_test": true,
+  "remote_host": "mac-rank1",
+  "memory": {
+    "cap_gib": 420,
+    "max_swap_gib": 2.0,
+    "probe": [
+      "bash",
+      "tools/mem_macos.sh"
+    ],
+    "interval_s": 3
+  },
+  "require_ac": true
+}

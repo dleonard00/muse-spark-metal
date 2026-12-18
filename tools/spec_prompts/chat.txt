@@ -1,0 +1,1 @@
+<|begin_of_text|><|start|>user<|message|>Explain in clear technical detail how FlashAttention-2 computes exact scaled dot-product attention in O(N) memory using online softmax rescaling, and contrast it with standard O(N^2) attention on GPU SRAM vs HBM.<|eot|><|start|>assistant to=self<|message|><|eom|><|start|>assistant to=user<|message|>
