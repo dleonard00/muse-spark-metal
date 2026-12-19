@@ -987,27 +987,48 @@ pub const PldMatcher = struct {
     /// Maps hash of n-gram ending at position `pos` -> most recent `pos`
     tab4: []u32,
     tab3: []u32,
+    tab6: []u32,
+    tab8: []u32,
 
     pub fn init(allocator: Allocator) !PldMatcher {
         const t4 = try allocator.alloc(u32, TABLE_SIZE);
         errdefer allocator.free(t4);
         const t3 = try allocator.alloc(u32, TABLE_SIZE);
         errdefer allocator.free(t3);
+        const t6 = try allocator.alloc(u32, TABLE_SIZE);
+        errdefer allocator.free(t6);
+        const t8 = try allocator.alloc(u32, TABLE_SIZE);
+        errdefer allocator.free(t8);
         @memset(t4, EMPTY);
         @memset(t3, EMPTY);
-        return .{ .allocator = allocator, .tab4 = t4, .tab3 = t3 };
+        @memset(t6, EMPTY);
+        @memset(t8, EMPTY);
+        return .{ .allocator = allocator, .tab4 = t4, .tab3 = t3, .tab6 = t6, .tab8 = t8 };
     }
 
     pub fn deinit(self: *PldMatcher) void {
         self.history.deinit(self.allocator);
         self.allocator.free(self.tab4);
         self.allocator.free(self.tab3);
+        self.allocator.free(self.tab6);
+        self.allocator.free(self.tab8);
     }
 
     pub fn reset(self: *PldMatcher) void {
         self.history.clearRetainingCapacity();
         @memset(self.tab4, EMPTY);
         @memset(self.tab3, EMPTY);
+        @memset(self.tab6, EMPTY);
+        @memset(self.tab8, EMPTY);
+    }
+
+    inline fn hashSlice(s: []const u32) usize {
+        var h: u64 = 0x517cc1b727220a95;
+        for (s) |v| {
+            h ^= @as(u64, v) *% 0x9E3779B97F4A7C15;
+            h = (h ^ (h >> 27)) *% 0x94D049BB133111EB;
+        }
+        return @intCast((h ^ (h >> 32)) & TABLE_MASK);
     }
 
     inline fn hash3(a: u32, b: u32, c: u32) usize {
@@ -1040,7 +1061,53 @@ pub const PldMatcher = struct {
             if (pos >= 3) {
                 self.tab4[hash4(h[pos - 3], h[pos - 2], h[pos - 1], h[pos])] = @intCast(pos);
             }
+            if (pos >= 5) {
+                self.tab6[hashSlice(h[pos - 5 .. pos + 1])] = @intCast(pos);
+            }
+            if (pos >= 7) {
+                self.tab8[hashSlice(h[pos - 7 .. pos + 1])] = @intCast(pos);
+            }
         }
+    }
+
+    /// Move 37 R2 High-Precision 6/8-Gram Hybrid Prompt-Lookup:
+    /// Requires an exact 8-gram match first, or a 6-gram match, and caps `out.len` cleanly
+    /// (tile-0 safe `k_cap <= 7` -> `B <= 8`) so prose never suffers false triggers while
+    /// verbatim code / RAG / file-edit spans jump ahead of DFlash2 with zero GPU draft pass!
+    pub fn proposeStrict68(self: *const PldMatcher, anchor_tok: u32, out: []u32) usize {
+        const h = self.history.items;
+        const max_k = out.len;
+        if (max_k == 0 or h.len < 6) return 0;
+
+        if (h.len >= 7) {
+            var key8: [8]u32 = undefined;
+            @memcpy(key8[0..7], h[h.len - 7 .. h.len]);
+            key8[7] = anchor_tok;
+            const slot = self.tab8[hashSlice(&key8)];
+            if (slot != EMPTY and slot >= 7) {
+                const idx: usize = slot;
+                if (idx + 1 < h.len and std.mem.eql(u32, h[idx - 7 .. idx + 1], &key8)) {
+                    const avail = @min(max_k, h.len - (idx + 1));
+                    @memcpy(out[0..avail], h[idx + 1 .. idx + 1 + avail]);
+                    return avail;
+                }
+            }
+        }
+        if (h.len >= 5) {
+            var key6: [6]u32 = undefined;
+            @memcpy(key6[0..5], h[h.len - 5 .. h.len]);
+            key6[5] = anchor_tok;
+            const slot = self.tab6[hashSlice(&key6)];
+            if (slot != EMPTY and slot >= 5) {
+                const idx: usize = slot;
+                if (idx + 1 < h.len and std.mem.eql(u32, h[idx - 5 .. idx + 1], &key6)) {
+                    const avail = @min(max_k, h.len - (idx + 1));
+                    @memcpy(out[0..avail], h[idx + 1 .. idx + 1 + avail]);
+                    return avail;
+                }
+            }
+        }
+        return 0;
     }
 
     /// Look up the longest recent exact match for the suffix ending at `history[len-1]`
@@ -3073,6 +3140,12 @@ pub const Speculator = struct {
             .ctx_lens = ctx_lens,
         };
 
+        const draft_ar_bytes = @as(usize, B) * constants.HIDDEN_SIZE * 2;
+        const use_draft_pp = if (rdma) |r| (draft_ar_bytes <= r.streamMaxBytes()) else false;
+        if (use_draft_pp) {
+            try rdma.?.streamBeginDual(draft_ar_bytes, draft_ar_bytes);
+        }
+
         for (0..DRAFT_NUM_LAYERS) |l| {
             const lw = &self.dflash2_layers[l];
             if (l == 0) {
@@ -3115,7 +3188,12 @@ pub const Speculator = struct {
                     pt = n1;
                 }
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_draft_pp) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
                 if (prof) {
                     const n2 = draftNowNs();
                     self.prof_attn_rdma_ns += n2 - pt;
@@ -3149,7 +3227,12 @@ pub const Speculator = struct {
                     pt = n1;
                 }
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_draft_pp) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
                 if (prof) {
                     const n2 = draftNowNs();
                     self.prof_mlp_rdma_ns += n2 - pt;
@@ -3461,6 +3544,12 @@ pub const Speculator = struct {
         dk.dispatchEmbedRaw(ctx, self.tok_ids.gpu_addr, target_weights.embed_tokens.gpu_addr, self.h_buf.gpu_addr, B);
         ctx.barrier();
 
+        const draft_ar_bytes = @as(usize, B) * constants.HIDDEN_SIZE * 2;
+        const use_draft_pp = if (rdma) |r| (draft_ar_bytes <= r.streamMaxBytes()) else false;
+        if (use_draft_pp) {
+            try rdma.?.streamBeginDual(draft_ar_bytes, draft_ar_bytes);
+        }
+
         for (0..DRAFT_NUM_LAYERS) |l| {
             const lw = &self.dflash2_layers[l];
             if (l == 0) {
@@ -3540,7 +3629,12 @@ pub const Speculator = struct {
                     pt = n1;
                 }
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_draft_pp) {
+                    try r.streamAllReduceSumBf16(0, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(0);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
                 if (prof) {
                     const n2 = draftNowNs();
                     self.prof_attn_rdma_ns += n2 - pt;
@@ -3582,7 +3676,12 @@ pub const Speculator = struct {
                     pt = n1;
                 }
                 const ptr = self.branch_buf.asSlice(u16).ptr;
-                try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                if (use_draft_pp) {
+                    try r.streamAllReduceSumBf16(1, ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                    if (l + 1 < DRAFT_NUM_LAYERS) try r.streamRepostRecv(1);
+                } else {
+                    try r.allReduceSumBf16(ptr, ptr, @as(usize, B) * constants.HIDDEN_SIZE);
+                }
                 if (prof) {
                     const n2 = draftNowNs();
                     self.prof_mlp_rdma_ns += n2 - pt;

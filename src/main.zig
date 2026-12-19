@@ -285,6 +285,22 @@ fn parseCommonArgs(allocator: Allocator, argv: []const [*:0]const u8) !CommonArg
         } else if (std.mem.eql(u8, a, "--no-prefill-v5")) {
             res.engine_cfg.prefill_v5 = false;
             res.engine_cfg.prefill_v3 = true;
+        } else if (std.mem.eql(u8, a, "--moe-prefill-seg128")) {
+            res.engine_cfg.moe_prefill_seg128 = true;
+        } else if (std.mem.eql(u8, a, "--no-moe-prefill-seg128")) {
+            res.engine_cfg.moe_prefill_seg128 = false;
+        } else if (std.mem.eql(u8, a, "--flash-prefill-v4")) {
+            res.engine_cfg.flash_prefill_v4 = true;
+        } else if (std.mem.eql(u8, a, "--no-flash-prefill-v4")) {
+            res.engine_cfg.flash_prefill_v4 = false;
+        } else if (std.mem.eql(u8, a, "--rdma-stream-pp")) {
+            res.engine_cfg.rdma_stream_pp = true;
+        } else if (std.mem.eql(u8, a, "--no-rdma-stream-pp")) {
+            res.engine_cfg.rdma_stream_pp = false;
+        } else if (std.mem.eql(u8, a, "--ep-moe")) {
+            res.engine_cfg.ep_moe = true;
+        } else if (std.mem.eql(u8, a, "--no-ep-moe")) {
+            res.engine_cfg.ep_moe = false;
         } else if (std.mem.eql(u8, a, "--flash-decode-v2")) {
             res.engine_cfg.flash_decode_v2 = true;
         } else if (std.mem.eql(u8, a, "--spec-tree") and i + 1 < argv.len) {
@@ -311,6 +327,8 @@ fn parseCommonArgs(allocator: Allocator, argv: []const [*:0]const u8) !CommonArg
             res.engine_cfg.flash_decode_v2 = true;
         } else if (std.mem.eql(u8, a, "--spec-tree-16")) {
             res.engine_cfg.spec_tree_16 = true;
+        } else if (std.mem.eql(u8, a, "--no-spec-tree-16")) {
+            res.engine_cfg.spec_tree_16 = false;
         } else if (std.mem.eql(u8, a, "--spec-tree-adaptive")) {
             res.engine_cfg.spec_tree_adaptive = true;
         } else if (std.mem.eql(u8, a, "--no-spec-tree-adaptive")) {

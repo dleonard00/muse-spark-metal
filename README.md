@@ -1,8 +1,46 @@
 # `muse-spark-metal` — Bare-Metal Metal 4.1 + TB5 RDMA Engine for Muse-Spark-Open-816B-A42B (Exact & NVFP4)
 
-A standalone, zero-Python **Zig + Apple Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RDMA** multimodal inference engine and OpenAI-compatible HTTP/SSE server (`/v1/chat/completions` and native `/v1/responses`) for [`meta-models/Muse-Spark-open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B-NVFP4) across **dual 512 GB Apple M5 Ultra Mac Studios**.
+A standalone, zero-Python **Zig + Apple Metal 4.1 (NAX) + 4-rail Thunderbolt 5 RDMA** multimodal inference engine and multi-protocol HTTP/SSE server (`/v1/chat/completions`, native `/v1/responses`, `/v1/completions`, and Anthropic `/v1/messages`) for [`meta-models/Muse-Spark-open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B-NVFP4) across **dual 512 GB Apple M5 Ultra Mac Studios**.
 
-Supports both **100% lossless checkpoint-exact precision (`--mode exact --kv bf16`, default)** and **opt-in all-NVFP4 (`--mode nvfp4`) / FP8 (`--mode fp8`)** modes, full 4-modality input (**Text, Image, Audio, Video**), verified **512K needles & 1M KV allocation**, and lossless **DFlash2 speculative decoding**.
+Supports both **100% lossless checkpoint-exact precision (`--mode exact --kv bf16 --ep-moe`, default)** and **opt-in all-NVFP4 (`--mode nvfp4 --ctx 1048576`) / FP8 (`--mode fp8`)** modes, **Zero-Xcode Runtime Metal 4.1 compilation** on CommandLineTools-only peers, full 4-modality input (**Text, Image, Audio, Video**), verified **512K needles & 1M KV allocation**, and lossless **DFlash2 + 6/8-gram PLD speculative decoding**.
+
+---
+
+## Move 37 Round 2 Benchmarks (Live HTTP `:8085`, `--mode exact --ctx 262144`)
+
+| Metric | Round 1 Baseline (TP=2) | **Round 2 Winner (Move 37 Whole-Expert EP=2)** | Delta vs R1 |
+|---|---:|---:|---:|
+| **Cold Startup (`--ctx 262144`)** | 42.93 s | **32.24 s** *(255.78 GiB @ 10.96 GiB/s)* | **-24.9% (-10.69 s)** |
+| **Live HTTP 4K Cold Prefill (`2,946 tok`)** | 759.9 tok/s (3,876.9 ms) | **1,460.5 tok/s** *(2,017.1 ms; peak 1,471.3)* | **+92.2% (1.92×)** |
+| **Live HTTP 4K Warm Prefill** | 2,951.7 ms | **1,590.1 ms** *(peak 1,586.7 ms)* | **-46.1%** |
+| **Live HTTP 16K Cold Prefill (`11,355 tok`)** | 1,119.5 tok/s (10,143.2 ms) | **1,585.5 tok/s** *(7,161.6 ms; 3/3 needles)* | **+41.6% (-2.98 s)** |
+| **Live HTTP 32K Cold Prefill (`22,423 tok`)** | 1,144.2 tok/s (19,596.8 ms) | **1,565.0 tok/s** *(14,328.0 ms)* | **+36.8% (-5.27 s)** |
+| **CLI 4K Cold Prefill (`4,096 tok`)** | 1,129.0 tok/s *(Phase 17)* | **1,704.6 tok/s** *(2,402.9 ms)* | **+51.0%** |
+| **Live HTTP `c1` Greedy (`T=0.0`)** | 29.14 med / 29.73 mean | **31.47 med / 31.25 mean** *(peak 36.18)* | **+8.0% med** |
+| **Live HTTP `c1` 4-Domain Spec (`T=0.6`)** | 33.16 mean *(code 40.60, rag 30.37)* | **34.73 mean** *(code **43.62**, rag **32.95**)* | **+4.7%** |
+| **Live HTTP `c4` Concurrent (`T=0.6`)** | 54.29 agg / 67.45 sum | **57.89 agg (exp2) / 71.06 sum** | **+5.4% sum** |
+| **4K FP64 KLD vs Reference (Top-1 / Top-5)** | 0.004824 | **0.003781** *(98.44% / **100.00%**)* | **-21.6% lower KLD** |
+| **Greedy Speculative Parity (`AR == DFlash2`)** | 128/128 | **128/128 (100.00% bitwise identical)** | Lossless (`acc=7.94`) |
+| **Opt-in `--mode nvfp4 --ctx 1048576`** | 933.6 tok/s 4K prefill | **1,508–1,594 tok/s prefill, 61.60 tok/s dec** | **+61–71% prefill, 128/128 PASS** |
+| **Memory & Swap (Dual M5 Ultra)** | 261.2 / 257.1 GiB RSS | **260.76 / 256.69 GiB RSS, 0.00 MB swap growth** | **-0.42 GiB LESS RAM** |
+| **Zero-Xcode Runtime Metal 4.1 (`tops`)** | — | **7 shader libs JIT-compiled (991.5 GB/s, 127.5 TFLOPS)** | CLT-only portable |
+
+### Move 37 Round 2 Engineering Breakthroughs
+
+1. **Move 37 Whole-Expert Interleaved EP=2 (`--ep-moe`) + Compact Indirect Active-Expert Dispatch:**
+   - Replaces TP=2 split experts (`256 × I=2048/Mac`) with interleaved whole experts (`128 × I=4096/Mac`, `e_global = le * 2 + rank`, zero RAM delta).
+   - Eliminates all `15,360` strided `down_proj` SSD reads at startup (`42.93 s → 32.24 s`, `-24.9%`, `10.96 GiB/s` load).
+   - Runs `post_expert_norm_combine_ep` locally inside Segment B before RDMA, shrinking MoE AllReduce traffic **8.00×** (`[B, 8, 4096]` `64 KiB/tok` → `[B, 4096]` `8 KiB/tok`), crushing 4K `dn_rdma` by **-68.6%** and cutting 4K KLD to **0.003781** (full `I=4096` FP32 dot product with zero mid-sum BF16 truncation).
+   - `moe_build_expert_buckets_ep_compact` dispatches only active local experts via `dispatchThreadgroupsIndirect`, eliminating 40–97% of empty threadgroups on decode/verify (`c1` median `30.62 → 31.47 tok/s`).
+2. **Prefill Super-Kernels (`--moe-prefill-seg128` + `--flash-prefill-v4`):**
+   - Direct-Gather `BM=128 BN=64(32G+32U) BK=128` Padded `Ws[64×136]` 8-SG NVFP4 & BF16 MoE prefill + `BQ=64 BK=64` 8-SG Direct-KV / Direct-Page-Tensor NAX `FlashPrefill v4` + fixed single-pass `B < 3584` threshold (eliminating 200 GiB double-reads on 4K prompts: **+92.2%** 4K cold prefill!).
+3. **`12 MiB` 1-WQE 4-Rail RDMA + Dual-Size Zero-Barrier Ping-Pong Streamed RDMA:**
+   - Upgraded RDMA slots `8 → 12 MiB` (`3 MiB/rail`, 1 WQE/rail) with `QOS_CLASS_USER_INTERACTIVE` GCD and Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (`124 → 1` target barriers, `10 → 1` DFlash2 barriers — total 5-layer draft RDMA down to **0.54–0.70 ms** and total draft latency down to **8.03 ms/cycle**!).
+4. **Rank-1 Zero-Gap GPU Keepalive (`CMD_WARM_GPU` + `NSActivityLatencyCritical`) & 6/8-Gram PLD Hybrid:**
+   - Eliminates macOS SSH `Background`-session AGX DVFS downclocking on Rank 1 during Rank-0 DFlash2 drafting, plus zero-cost tile-0 capped 6/8-gram `--spec-pld` hybrid alongside the lossless entropy-adaptive 16-node DFlash2 tree.
+5. **Zero-Xcode Runtime Metal 4.1 Fallback & Full Multi-Protocol API:**
+   - Automatically compiles all 7 `.metal` shader libraries at runtime with Metal 4.1 (`0x40001`) when `.metallib` is absent or `MUSE_RUNTIME_METAL=1` is set (verified on CommandLineTools-only `tops-mac-studio`).
+   - Added full `POST /v1/completions` (NS + SSE) and Anthropic `POST /v1/messages` (NS + SSE + `thinking` + `tool_use` + `x-api-key` auth) alongside `/v1/chat/completions` and `/v1/responses`.
 
 ---
 
@@ -183,6 +221,17 @@ curl -s http://127.0.0.1:8085/v1/responses \
 # Stop cleanly
 PEER_HOST=mac-rank1 ./ms stop
 ```
+
+---
+
+## Acknowledgements & Credits
+
+- **Meta AI** — [`meta-models/Muse-Spark-open-816B-A42B-NVFP4`](https://huggingface.co/meta-models/Muse-Spark-open-816B-A42B-NVFP4) and [`meta-models/Muse-Spark-Open-DFlash2`](https://huggingface.co/meta-models/Muse-Spark-Open-DFlash2) weights & architecture.
+- **[@LazyLocalLLM](https://x.com/LazyLocalLLM)** — Apple Silicon Metal 4 / M5 NAX optimization patterns, UltraFusion memory striping, and dual-Mac Thunderbolt 5 RDMA community benchmarks.
+- **[@u1tra_instinct](https://x.com/u1tra_instinct) (`drowzeys`)** — Padded-`Ws` direct-gather `BM=128` MoE prefill tiling and high-occupancy Metal 4.1 NAX kernel techniques.
+- **[@ashxhart](https://x.com/ashxhart) ([TensorFold](https://github.com/TensorFold))** — Zero-Xcode runtime Metal 4.1 compilation and macOS local LLM serving insights.
+- **[`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill)** — Roofline ceiling methodology, noise-controlled `Control → Candidate → Control` A/B ledger discipline, and exact FP64 KLD gating.
+- **[`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37)** ([Attention Heads](https://www.attentionheads.ai/move-37)) — Structural reframing methodology behind Whole-Expert Interleaved EP=2, cross-layer causal RDMA-overlapped prefill, and lossless speculative tree verification.
 
 ---
 

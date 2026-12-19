@@ -1996,3 +1996,83 @@ kernel void MK(compact_kv_tree_path)(
         }
     }
 }
+
+
+// ============================================================================
+// Move 37 Whole-Expert EP=2 Local Post-Expert RMSNorm + Weighted Partial Combine
+// Applies InputScaleRMSNorm + expert_weight ONLY to locally-owned experts
+// `(expert_inds[b*K + k] & 1u) == rank`, writing partial `[B, 4096]` BF16 so
+// RDMA AllReduce shrinks 8x (`[B, 8, 4096]` -> `[B, 4096]`, 64 KiB/tok -> 8 KiB/tok)!
+// Dispatch: grid = (B, 1, 1), tg = (1024, 1, 1)
+// ============================================================================
+struct PostExpertCombineEpParams {
+    uint32_t B;
+    uint32_t K;
+    uint32_t D;
+    float eps;
+    uint32_t rank;
+    uint32_t world_size;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+
+kernel void MK(post_expert_norm_combine_ep)(
+    device const bfloat* experts             [[buffer(0)]],
+    device const uint32_t* expert_inds       [[buffer(1)]],
+    device const float* weights              [[buffer(2)]],
+    device const bfloat* norm_w              [[buffer(3)]],
+    device bfloat* out                       [[buffer(4)]],
+    constant PostExpertCombineEpParams& p    [[buffer(5)]],
+    uint tgid                                [[threadgroup_position_in_grid]],
+    uint tid                                 [[thread_position_in_threadgroup]],
+    uint sg                                  [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= p.B) return;
+
+    constexpr int SG = 32;
+    constexpr int K_MAX = 16;
+    threadgroup float buf[K_MAX * SG];
+
+    uint n4 = p.D >> 2; // D=4096 -> n4=1024 (1 ushort4 per thread!)
+    device const ushort4* nw4 = (device const ushort4*)norm_w;
+    float4 wv = (tid < n4) ? float4(as_type<bfloat4>(nw4[tid])) : float4(0.0f);
+
+    uint owned_mask = 0u;
+    float sum_sq[K_MAX];
+    for (uint k = 0u; k < p.K; ++k) {
+        uint e = expert_inds[(uint64_t)tgid * (uint64_t)p.K + k];
+        if ((e & 1u) == p.rank) {
+            owned_mask |= (1u << k);
+            uint64_t base4 = ((uint64_t)tgid * (uint64_t)p.K + (uint64_t)k) * (uint64_t)n4;
+            device const ushort4* exp4 = (device const ushort4*)experts + base4;
+            float4 v = (tid < n4) ? (float4(as_type<bfloat4>(exp4[tid])) * wv) : float4(0.0f);
+            sum_sq[k] = simd_sum(dot(v, v));
+        } else {
+            sum_sq[k] = 0.0f;
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint k = 0u; k < p.K; ++k) buf[k * SG + sg] = sum_sq[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float4 acc = float4(0.0f);
+    for (uint k = 0u; k < p.K; ++k) {
+        if ((owned_mask & (1u << k)) == 0u) continue;
+        float tot_sq = simd_sum(buf[k * SG + lane]);
+        float inv = metal::precise::rsqrt(tot_sq / (float)p.D + p.eps);
+        float ew = (float)(bfloat)weights[(uint64_t)tgid * (uint64_t)p.K + k];
+        uint64_t base4 = ((uint64_t)tgid * (uint64_t)p.K + (uint64_t)k) * (uint64_t)n4;
+        device const ushort4* exp4 = (device const ushort4*)experts + base4;
+        if (tid < n4) {
+            float4 v = float4(as_type<bfloat4>(exp4[tid])) * wv;
+            acc += v * (inv * ew);
+        }
+    }
+    if (tid < n4) {
+        device ushort4* out4 = (device ushort4*)out + (uint64_t)tgid * (uint64_t)n4;
+        out4[tid] = as_type<ushort4>(bfloat4(acc));
+    }
+}

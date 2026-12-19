@@ -17,8 +17,9 @@
 #define MAX_RAILS RDMA_MAX_RAILS
 #define CQ_ENTRIES 128
 #define MAX_WR 32
-// Chunk size per RDMA wire message (Apple TB RDMA max WQE size: 1 MiB)
-#define WIRE_CHUNK_BYTES (1024u * 1024u)
+// Chunk size per RDMA wire message: 3 MiB/rail x 4 rails = 12 MiB in 1 WQE/rail
+// (beats Apple TB5 RDMA 1 MiB bottleneck -> 64 GB/s while staying <= 3.5 MiB/rail RECV cap!)
+#define WIRE_CHUNK_BYTES (3u * 1024u * 1024u)
 // Dual-rail stripe threshold: 32 KiB keeps 16 KiB Attn AllReduce on 1 rail (halves doorbell overhead),
 // while striping 64 KiB MoE across 2 rails and >= 256 KiB prefill tensors across all active rails (up to 4!).
 #define DUAL_RAIL_THRESHOLD (32768u)
@@ -90,13 +91,19 @@ struct RdmaContext {
     PeerDest ctrl_local;
     PeerDest ctrl_remote;
 
-    void* send_buf;         // aliases send_slots[0] (8 MiB, zero-copy MTLBuffer wrapped)
-    void* recv_buf;         // aliases recv_slots[0] (8 MiB, zero-copy MTLBuffer wrapped)
-    void* send_slots[2];    // 2 x 8 MiB ping-pong MRs (each <= 15.625 MiB Apple TB RDMA MR cap)
+    void* send_buf;         // aliases send_slots[0] (12 MiB, zero-copy MTLBuffer wrapped)
+    void* recv_buf;         // aliases recv_slots[0] (12 MiB, zero-copy MTLBuffer wrapped)
+    void* send_slots[2];    // 2 x 12 MiB ping-pong MRs (each <= 15.625 MiB Apple TB RDMA MR cap)
     void* recv_slots[2];
     void* ctrl_send_buf;
     void* ctrl_recv_buf;
     size_t slot_bytes;
+
+    // Dual-Size Zero-Barrier Ping-Pong Streamed RDMA state (Slot 0 = o_proj, Slot 1 = moe_down)
+    size_t stream_nbytes[2];
+    int stream_rails[2];
+    int stream_expected[2];
+    int stream_done[2];
 };
 
 static int load_ibv_api(IbvApi* api) {
@@ -670,7 +677,14 @@ int rdma_rank(const RdmaContext* ctx) { return ctx ? ctx->rank : -1; }
 int rdma_num_rails(const RdmaContext* ctx) { return ctx ? ctx->num_rails : 0; }
 void* rdma_send_buf(RdmaContext* ctx) { return ctx ? ctx->send_buf : NULL; }
 void* rdma_recv_buf(RdmaContext* ctx) { return ctx ? ctx->recv_buf : NULL; }
+void* rdma_send_buf_slot(RdmaContext* ctx, int slot) { return ctx ? ctx->send_slots[slot & 1] : NULL; }
+void* rdma_recv_buf_slot(RdmaContext* ctx, int slot) { return ctx ? ctx->recv_slots[slot & 1] : NULL; }
 size_t rdma_slot_bytes(const RdmaContext* ctx) { return ctx ? ctx->slot_bytes : 0; }
+size_t rdma_stream_max_bytes(const RdmaContext* ctx) {
+    if (!ctx || ctx->num_rails <= 0) return 0;
+    size_t cap = (1536u * 1024u) * (size_t)ctx->num_rails; // 1.5 MiB/rail per slot -> 3.0 MiB/rail total <= 3.5 MiB/rail cap
+    return cap < RDMA_STREAM_MAX_BYTES ? cap : RDMA_STREAM_MAX_BYTES;
+}
 
 // Drop-free 64-byte rendezvous on dedicated ctrl_qp (always has 4 pre-posted 64B RECVs!).
 int rdma_barrier(RdmaContext* ctx) {
@@ -919,7 +933,7 @@ static inline void neon_add_bf16(const uint16_t* a, const uint16_t* b, uint16_t*
     // Only dispatch 8 GCD threads for >= 4 MiB (prefill); decode/verify (<= 2 MiB) finishes in <10 us single-threaded!
     if (n >= 2097152u) {
         NeonBf16Ctx c = { a, b, out, n, 8u };
-        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &c, neon_add_bf16_worker);
+        dispatch_apply_f(8u, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &c, neon_add_bf16_worker);
     } else {
         neon_add_bf16_range(a, b, out, n);
     }
@@ -964,14 +978,16 @@ int rdma_allreduce_sum_bf16(RdmaContext* ctx, const uint16_t* in_ptr, uint16_t* 
     if (!ctx) return -1;
     if (count == 0) return 0;
 
-    // 4-Rail + Dual-8 MiB Ping-Pong Pipelined AllReduce for > 8 MiB prefill tensors!
-    // Uses two independent 8 MiB MRs (send_slots[0/1], recv_slots[0/1]): each 8 MiB slot stripes
-    // symmetrically across all 4 TB5 rails (2 x 1 MiB WQEs/rail, 1 ctrl barrier per 8 MiB), while
-    // 8 GCD P-core threads overlap neon_add_bf16(chunk c-1) + memcpy(chunk c+1) on the other slot!
-    const size_t max_elems = ctx->slot_bytes / sizeof(uint16_t);
+    // 4-Rail + Dual-12 MiB Ping-Pong Pipelined AllReduce for > 12 MiB prefill tensors!
+    // Uses two independent 12 MiB MRs (send_slots[0/1], recv_slots[0/1]): each 12 MiB slot stripes
+    // symmetrically across all 4 TB5 rails (1 x 3 MiB WQE/rail, 1 ctrl barrier per 12 MiB -> 64 GB/s!),
+    // while 8 GCD P-core threads overlap neon_add_bf16(chunk c-1) + memcpy(chunk c+1) on the other slot!
+    size_t wave_bytes = WIRE_CHUNK_BYTES * (size_t)(ctx->num_rails > 0 ? ctx->num_rails : 1);
+    if (wave_bytes > ctx->slot_bytes) wave_bytes = ctx->slot_bytes;
+    const size_t max_elems = wave_bytes / sizeof(uint16_t);
     if (count > max_elems && (const void*)in_ptr != ctx->send_buf && (const void*)out_ptr != ctx->send_buf) {
         const size_t num_chunks = (count + max_elems - 1u) / max_elems;
-        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
         const size_t c0_elems = (count < max_elems) ? count : max_elems;
         {
@@ -1122,7 +1138,8 @@ int rdma_broadcast(RdmaContext* ctx, void* buf_ptr, size_t nbytes, int root_rank
 
     uint8_t* bp = (uint8_t*)buf_ptr;
     const int use_rails = choose_rails(ctx, nbytes);
-    const size_t wave_cap = WIRE_CHUNK_BYTES * (size_t)use_rails;
+    size_t wave_cap = WIRE_CHUNK_BYTES * (size_t)use_rails;
+    if (wave_cap > ctx->slot_bytes) wave_cap = ctx->slot_bytes;
     size_t off = 0;
 
     while (off < nbytes) {
@@ -1175,4 +1192,118 @@ int rdma_ctrl_broadcast(RdmaContext* ctx, void* buf_ptr, size_t nbytes) {
     } else {
         return tcp_recv_all(ctx->tcp_fd, buf_ptr, nbytes);
     }
+}
+
+// ============================================================================
+// Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (124 AllReduces -> 1 barrier!)
+// ============================================================================
+static int stream_post_recv_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails, int* out_n_recvs) {
+    slot &= 1;
+    uint8_t* rb = (uint8_t*)ctx->recv_slots[slot];
+    uint64_t stag = ((uint64_t)slot) << 56;
+    size_t pos = 0;
+    int n_recvs = 0;
+    for (int i = 0; i < use_rails; i++) {
+        size_t len = (i + 1 == use_rails)
+            ? (nbytes - pos)
+            : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+        if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+        if (len == 0) continue;
+        Rail* r = &ctx->rails[i];
+        if (qp_post_recv(r->qp, rb + pos, (uint32_t)len, r->mr_recv[slot]->lkey, stag | (100ULL + (uint64_t)i)) != 0)
+            return -1;
+        pos += len;
+        n_recvs++;
+    }
+    if (out_n_recvs) *out_n_recvs = n_recvs;
+    return 0;
+}
+
+static int stream_post_send_slot(RdmaContext* ctx, int slot, size_t nbytes, int use_rails) {
+    slot &= 1;
+    uint8_t* sb = (uint8_t*)ctx->send_slots[slot];
+    uint64_t stag = ((uint64_t)slot) << 56;
+    size_t pos = 0;
+    for (int i = 0; i < use_rails; i++) {
+        size_t len = (i + 1 == use_rails)
+            ? (nbytes - pos)
+            : (((nbytes - pos) / (size_t)(use_rails - i)) & ~((size_t)63u));
+        if (len == 0 && i + 1 < use_rails) len = (nbytes - pos) / (size_t)(use_rails - i);
+        if (len == 0) continue;
+        Rail* r = &ctx->rails[i];
+        if (qp_post_send(r->qp, sb + pos, (uint32_t)len, r->mr_send[slot]->lkey, stag | (200ULL + (uint64_t)i)) != 0)
+            return -1;
+        pos += len;
+    }
+    return 0;
+}
+
+static int stream_poll_slot(RdmaContext* ctx, int slot) {
+    slot &= 1;
+    int poll_rails = ctx->stream_rails[0] > ctx->stream_rails[1] ? ctx->stream_rails[0] : ctx->stream_rails[1];
+    if (poll_rails > ctx->num_rails) poll_rails = ctx->num_rails;
+    struct ibv_wc wcs[16];
+    while (ctx->stream_done[slot] < ctx->stream_expected[slot]) {
+        for (int i = 0; i < poll_rails; i++) {
+            int n = ibv_poll_cq(ctx->rails[i].cq, 16, wcs);
+            if (n < 0) {
+                fprintf(stderr, "[rdma] stream ibv_poll_cq error on %s: %d\n", ctx->rails[i].name, n);
+                return -1;
+            }
+            for (int k = 0; k < n; k++) {
+                if (wcs[k].status != IBV_WC_SUCCESS) {
+                    fprintf(stderr, "[rdma] stream WC error on %s: status=%d wr_id=0x%llx opcode=%d\n",
+                            ctx->rails[i].name, wcs[k].status,
+                            (unsigned long long)wcs[k].wr_id, wcs[k].opcode);
+                    return -1;
+                }
+                int ws = (int)((wcs[k].wr_id >> 56) & 1ULL);
+                ctx->stream_done[ws]++;
+            }
+        }
+    }
+    ctx->stream_done[slot] -= ctx->stream_expected[slot];
+    return 0;
+}
+
+int rdma_stream_begin_dual(RdmaContext* ctx, size_t nbytes0, size_t nbytes1) {
+    if (!ctx || nbytes0 == 0 || nbytes1 == 0) return -1;
+    size_t cap = rdma_stream_max_bytes(ctx);
+    if (nbytes0 > cap || nbytes1 > cap) return -1;
+    int r0 = choose_rails(ctx, nbytes0);
+    int r1 = choose_rails(ctx, nbytes1);
+    int nr0 = 0, nr1 = 0;
+    if (stream_post_recv_slot(ctx, 0, nbytes0, r0, &nr0) != 0) return -1;
+    if (stream_post_recv_slot(ctx, 1, nbytes1, r1, &nr1) != 0) return -1;
+    if (rdma_barrier(ctx) != 0) return -1;
+    ctx->stream_nbytes[0] = nbytes0;
+    ctx->stream_nbytes[1] = nbytes1;
+    ctx->stream_rails[0] = r0;
+    ctx->stream_rails[1] = r1;
+    ctx->stream_expected[0] = nr0 * 2;
+    ctx->stream_expected[1] = nr1 * 2;
+    ctx->stream_done[0] = 0;
+    ctx->stream_done[1] = 0;
+    return 0;
+}
+
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot) {
+    if (!ctx) return -1;
+    slot &= 1;
+    if (ctx->stream_nbytes[slot] == 0) return -1;
+    return stream_post_recv_slot(ctx, slot, ctx->stream_nbytes[slot], ctx->stream_rails[slot], NULL);
+}
+
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, const uint16_t* in_ptr, uint16_t* out_ptr, size_t count) {
+    if (!ctx || count == 0) return -1;
+    slot &= 1;
+    size_t nbytes = count * sizeof(uint16_t);
+    if (nbytes != ctx->stream_nbytes[slot]) return -1;
+    if ((const void*)in_ptr != ctx->send_slots[slot]) {
+        memcpy(ctx->send_slots[slot], in_ptr, nbytes);
+    }
+    if (stream_post_send_slot(ctx, slot, nbytes, ctx->stream_rails[slot]) != 0) return -1;
+    if (stream_poll_slot(ctx, slot) != 0) return -1;
+    neon_add_bf16((const uint16_t*)ctx->send_slots[slot], (const uint16_t*)ctx->recv_slots[slot], out_ptr, count);
+    return 0;
 }

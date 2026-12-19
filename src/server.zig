@@ -210,6 +210,7 @@ const HttpRequest = struct {
     method: []const u8,
     path: []const u8,
     authorization: ?[]const u8,
+    x_api_key: ?[]const u8 = null,
     body: []u8,
     raw_headers: []u8,
 
@@ -297,6 +298,7 @@ fn readHttpRequest(allocator: Allocator, fd: c_int) HttpReadError!HttpRequest {
     var content_length: ?usize = null;
     var is_chunked = false;
     var authorization: ?[]const u8 = null;
+    var x_api_key: ?[]const u8 = null;
 
     var hdr_pos = if (first_crlf + 2 <= raw_headers.len) first_crlf + 2 else raw_headers.len;
     while (hdr_pos < raw_headers.len) {
@@ -318,6 +320,8 @@ fn readHttpRequest(allocator: Allocator, fd: c_int) HttpReadError!HttpRequest {
             }
         } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
             authorization = val;
+        } else if (std.ascii.eqlIgnoreCase(name, "x-api-key")) {
+            x_api_key = val;
         }
     }
 
@@ -348,6 +352,7 @@ fn readHttpRequest(allocator: Allocator, fd: c_int) HttpReadError!HttpRequest {
         .method = method,
         .path = path,
         .authorization = authorization,
+        .x_api_key = x_api_key,
         .body = try body.toOwnedSlice(allocator),
         .raw_headers = raw_headers,
     };
@@ -2083,15 +2088,18 @@ pub const Server = struct {
             return;
         }
 
-        // Enforce optional constant-time Bearer token auth on /v1/*
+        // Enforce optional constant-time Bearer token OR x-api-key auth on /v1/*
         if (self.config.api_key) |expected_key| {
             const ok = blk: {
+                if (req.x_api_key) |xk| {
+                    if (constantTimeEql(xk, expected_key)) break :blk true;
+                }
                 const auth = req.authorization orelse break :blk false;
                 if (!std.mem.startsWith(u8, auth, "Bearer ")) break :blk false;
                 break :blk constantTimeEql(auth[7..], expected_key);
             };
             if (!ok) {
-                sendErrorJson(self.allocator, cfd, "401 Unauthorized", "authentication_error", "Invalid or missing Bearer API key");
+                sendErrorJson(self.allocator, cfd, "401 Unauthorized", "authentication_error", "Invalid or missing API key");
                 return;
             }
         }
@@ -2106,8 +2114,18 @@ pub const Server = struct {
             return;
         }
 
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/completions")) {
+            self.handleCompletions(cfd, req.body);
+            return;
+        }
+
         if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/responses")) {
             self.handleResponses(cfd, req.body);
+            return;
+        }
+
+        if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, req.path, "/v1/messages")) {
+            self.handleAnthropicMessages(cfd, req.body);
             return;
         }
 
@@ -2656,6 +2674,743 @@ pub const Server = struct {
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(self.allocator);
             resp_ctx.writeResponseObjectJson(&out, status_str, incomplete_reason, null, usage) catch return;
+            sendJsonResponse(cfd, "200 OK", out.items);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /v1/completions (OpenAI Legacy Text Completions, NS + SSE)
+    // ------------------------------------------------------------------------
+    const TextCompletionCtx = struct {
+        allocator: Allocator,
+        fd: c_int,
+        stop_flag: *const std.atomic.Value(bool),
+        tokenizer: *const tok_mod.Tokenizer,
+        stream: bool,
+        comp_id: []const u8,
+        created: i64,
+        model: []const u8,
+        stop_seqs: []const []const u8,
+        text_acc: std.ArrayList(u8) = .empty,
+        sse_started: bool = false,
+        client_disconnected: bool = false,
+        tokens_seen: u32 = 0,
+
+        fn deinit(self: *TextCompletionCtx) void {
+            self.text_acc.deinit(self.allocator);
+        }
+
+        fn sendTextSse(self: *TextCompletionCtx, piece: []const u8, finish: ?[]const u8, usage_json: ?[]const u8) bool {
+            if (self.client_disconnected) return false;
+            if (!self.sse_started) {
+                if (!sendSseHeaders(self.fd)) {
+                    self.client_disconnected = true;
+                    return false;
+                }
+                self.sse_started = true;
+            }
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(self.allocator);
+            var nbuf: [64]u8 = undefined;
+            chunk.appendSlice(self.allocator, "data: {\"id\":") catch return false;
+            ct.writeJsonString(self.allocator, &chunk, self.comp_id) catch return false;
+            chunk.appendSlice(self.allocator, ",\"object\":\"text_completion\",\"created\":") catch return false;
+            chunk.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{self.created}) catch "0") catch return false;
+            chunk.appendSlice(self.allocator, ",\"model\":") catch return false;
+            ct.writeJsonString(self.allocator, &chunk, self.model) catch return false;
+            chunk.appendSlice(self.allocator, ",\"choices\":[{\"text\":") catch return false;
+            ct.writeJsonString(self.allocator, &chunk, piece) catch return false;
+            chunk.appendSlice(self.allocator, ",\"index\":0,\"logprobs\":null,\"finish_reason\":") catch return false;
+            if (finish) |fr| {
+                ct.writeJsonString(self.allocator, &chunk, fr) catch return false;
+            } else {
+                chunk.appendSlice(self.allocator, "null") catch return false;
+            }
+            chunk.appendSlice(self.allocator, "}]") catch return false;
+            if (usage_json) |uj| {
+                chunk.appendSlice(self.allocator, ",\"usage\":") catch return false;
+                chunk.appendSlice(self.allocator, uj) catch return false;
+            }
+            chunk.appendSlice(self.allocator, "}\n\n") catch return false;
+            if (!sendAll(self.fd, chunk.items)) {
+                self.client_disconnected = true;
+                return false;
+            }
+            return true;
+        }
+
+        fn onTokenCallback(user_data: ?*anyopaque, token_id: u32) bool {
+            const self: *TextCompletionCtx = @ptrCast(@alignCast(user_data orelse return false));
+            if (self.stop_flag.load(.acquire)) return false;
+            self.tokens_seen += 1;
+            const piece = self.tokenizer.decodeSingle(token_id);
+            if (piece.len == 0) return true;
+            self.text_acc.appendSlice(self.allocator, piece) catch return false;
+            if (self.stream) {
+                if (!self.sendTextSse(piece, null, null)) return false;
+            }
+            for (self.stop_seqs) |sq| {
+                if (sq.len > 0 and std.mem.endsWith(u8, self.text_acc.items, sq)) {
+                    self.text_acc.shrinkRetainingCapacity(self.text_acc.items.len - sq.len);
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    fn handleCompletions(self: *Server, cfd: c_int, body_bytes: []const u8) void {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body_bytes, .{}) catch {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Malformed JSON request body");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object");
+            return;
+        }
+        const root = parsed.value.object;
+        const prompt_val = root.get("prompt") orelse {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Missing required field 'prompt'");
+            return;
+        };
+        const prompt_str: []const u8 = switch (prompt_val) {
+            .string => |s| s,
+            .array => |arr| if (arr.items.len > 0 and arr.items[0] == .string) arr.items[0].string else {
+                sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "'prompt' must be a string");
+                return;
+            },
+            else => {
+                sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "'prompt' must be a string");
+                return;
+            },
+        };
+        if (prompt_str.len == 0) {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "'prompt' must be non-empty");
+            return;
+        }
+
+        const model = jsonOptString(root, "model") orelse self.config.model_name;
+        const stream = jsonOptBool(root, "stream") orelse false;
+        const echo = jsonOptBool(root, "echo") orelse false;
+        const max_tokens = jsonOptU32(root, "max_tokens") orelse 256;
+        const temperature = jsonOptF32(root, "temperature") orelse 0.0;
+        const top_p = jsonOptF32(root, "top_p") orelse 1.0;
+        const top_k = jsonOptU32(root, "top_k") orelse 0;
+        const seed = jsonOptU64(root, "seed");
+        var stop_list: std.ArrayList([]const u8) = .empty;
+        defer stop_list.deinit(self.allocator);
+        if (root.get("stop")) |sv| {
+            switch (sv) {
+                .string => |s| stop_list.append(self.allocator, s) catch {},
+                .array => |arr| {
+                    for (arr.items) |it| {
+                        if (it == .string) stop_list.append(self.allocator, it.string) catch {};
+                    }
+                },
+                else => {},
+            }
+        }
+
+        const prompt_tokens = self.callbacks.tokenizer.encode(prompt_str, self.allocator) catch {
+            sendErrorJson(self.allocator, cfd, "500 Internal Server Error", "server_error", "Tokenization failed");
+            return;
+        };
+        defer self.allocator.free(prompt_tokens);
+
+        var id_buf: [48]u8 = undefined;
+        const comp_id = makePrefixedId(&id_buf, "cmpl-");
+        const created = time(null);
+
+        var tctx = TextCompletionCtx{
+            .allocator = self.allocator,
+            .fd = cfd,
+            .stop_flag = &self.stopped,
+            .tokenizer = self.callbacks.tokenizer,
+            .stream = stream,
+            .comp_id = comp_id,
+            .created = created,
+            .model = model,
+            .stop_seqs = stop_list.items,
+        };
+        defer tctx.deinit();
+        if (echo) {
+            tctx.text_acc.appendSlice(self.allocator, prompt_str) catch {};
+        }
+
+        const gen_req = GenerateRequest{
+            .model = model,
+            .prompt = prompt_str,
+            .prompt_tokens = prompt_tokens,
+            .attachments = &.{},
+            .max_tokens = max_tokens,
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = seed,
+            .stop = stop_list.items,
+            .reasoning_effort = .low,
+            .stream = stream,
+            .response_format = null,
+            .tools = null,
+        };
+
+        const gen_res = self.callbacks.generate_fn(
+            self.callbacks.ctx,
+            &gen_req,
+            &tctx,
+            TextCompletionCtx.onTokenCallback,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Generation failed: {s}", .{@errorName(err)}) catch "Generation failed";
+            if (!stream or !tctx.sse_started) {
+                sendErrorJson(self.allocator, cfd, "500 Internal Server Error", "server_error", emsg);
+            }
+            return;
+        };
+
+        const ptoks: u32 = gen_res.prompt_tokens;
+        const ctoks: u32 = if (gen_res.completion_tokens > 0) gen_res.completion_tokens else tctx.tokens_seen;
+        const fr = gen_res.finish_reason.toJsonString();
+
+        if (stream) {
+            if (!tctx.client_disconnected) {
+                var ubuf: [192]u8 = undefined;
+                const ujson = std.fmt.bufPrint(
+                    &ubuf,
+                    "{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}}}",
+                    .{ ptoks, ctoks, ptoks + ctoks },
+                ) catch null;
+                _ = tctx.sendTextSse("", fr, ujson);
+                _ = sendAll(cfd, "data: [DONE]\n\n");
+            }
+        } else {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            var nbuf: [64]u8 = undefined;
+            out.appendSlice(self.allocator, "{\"id\":") catch return;
+            ct.writeJsonString(self.allocator, &out, comp_id) catch return;
+            out.appendSlice(self.allocator, ",\"object\":\"text_completion\",\"created\":") catch return;
+            out.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{created}) catch "0") catch return;
+            out.appendSlice(self.allocator, ",\"model\":") catch return;
+            ct.writeJsonString(self.allocator, &out, model) catch return;
+            out.appendSlice(self.allocator, ",\"choices\":[{\"text\":") catch return;
+            ct.writeJsonString(self.allocator, &out, tctx.text_acc.items) catch return;
+            out.appendSlice(self.allocator, ",\"index\":0,\"logprobs\":null,\"finish_reason\":") catch return;
+            ct.writeJsonString(self.allocator, &out, fr) catch return;
+            out.appendSlice(self.allocator, "}],\"usage\":{") catch return;
+            out.appendSlice(self.allocator, std.fmt.bufPrint(
+                &nbuf,
+                "\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d}",
+                .{ ptoks, ctoks, ptoks + ctoks },
+            ) catch "") catch return;
+            out.appendSlice(self.allocator, "}}") catch return;
+            sendJsonResponse(cfd, "200 OK", out.items);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // POST /v1/messages (Anthropic Messages API, NS + SSE)
+    // ------------------------------------------------------------------------
+    const AnthropicToolCall = struct {
+        id: []u8,
+        name: []u8,
+        arguments: []u8,
+    };
+
+    const AnthropicStreamCtx = struct {
+        allocator: Allocator,
+        fd: c_int,
+        stop_flag: *const std.atomic.Value(bool),
+        tokenizer: *const tok_mod.Tokenizer,
+        parser: ct.OutputParser,
+        stream: bool,
+        msg_id: []const u8,
+        model: []const u8,
+        stop_seqs: []const []const u8,
+        events: std.ArrayList(ct.OutputEvent) = .empty,
+        thinking_acc: std.ArrayList(u8) = .empty,
+        text_acc: std.ArrayList(u8) = .empty,
+        tool_calls: std.ArrayList(AnthropicToolCall) = .empty,
+        sse_started: bool = false,
+        msg_started: bool = false,
+        open_block_kind: enum { none, thinking, text } = .none,
+        next_block_idx: u32 = 0,
+        active_block_idx: u32 = 0,
+        client_disconnected: bool = false,
+        tokens_seen: u32 = 0,
+
+        fn deinit(self: *AnthropicStreamCtx) void {
+            self.parser.deinit();
+            for (self.events.items) |*ev| ev.deinit(self.allocator);
+            self.events.deinit(self.allocator);
+            self.thinking_acc.deinit(self.allocator);
+            self.text_acc.deinit(self.allocator);
+            for (self.tool_calls.items) |*tc| {
+                self.allocator.free(tc.id);
+                self.allocator.free(tc.name);
+                self.allocator.free(tc.arguments);
+            }
+            self.tool_calls.deinit(self.allocator);
+        }
+
+        fn sendNamedSse(self: *AnthropicStreamCtx, ev_name: []const u8, payload: []const u8) bool {
+            if (self.client_disconnected) return false;
+            if (!self.sse_started) {
+                if (!sendSseHeaders(self.fd)) {
+                    self.client_disconnected = true;
+                    return false;
+                }
+                self.sse_started = true;
+            }
+            var frame: std.ArrayList(u8) = .empty;
+            defer frame.deinit(self.allocator);
+            frame.appendSlice(self.allocator, "event: ") catch return false;
+            frame.appendSlice(self.allocator, ev_name) catch return false;
+            frame.appendSlice(self.allocator, "\ndata: ") catch return false;
+            frame.appendSlice(self.allocator, payload) catch return false;
+            frame.appendSlice(self.allocator, "\n\n") catch return false;
+            if (!sendAll(self.fd, frame.items)) {
+                self.client_disconnected = true;
+                return false;
+            }
+            return true;
+        }
+
+        fn ensureMessageStart(self: *AnthropicStreamCtx) bool {
+            if (!self.stream or self.msg_started) return true;
+            self.msg_started = true;
+            var p: std.ArrayList(u8) = .empty;
+            defer p.deinit(self.allocator);
+            p.appendSlice(self.allocator, "{\"type\":\"message_start\",\"message\":{\"id\":") catch return false;
+            ct.writeJsonString(self.allocator, &p, self.msg_id) catch return false;
+            p.appendSlice(self.allocator, ",\"type\":\"message\",\"role\":\"assistant\",\"model\":") catch return false;
+            ct.writeJsonString(self.allocator, &p, self.model) catch return false;
+            p.appendSlice(self.allocator, ",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}") catch return false;
+            return self.sendNamedSse("message_start", p.items);
+        }
+
+        fn closeOpenBlock(self: *AnthropicStreamCtx) bool {
+            if (!self.stream or self.open_block_kind == .none) return true;
+            var buf: [96]u8 = undefined;
+            const p = std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{self.active_block_idx}) catch return false;
+            self.open_block_kind = .none;
+            return self.sendNamedSse("content_block_stop", p);
+        }
+
+        fn ensureBlock(self: *AnthropicStreamCtx, kind: enum { thinking, text }) bool {
+            if (!self.stream) return true;
+            if (!self.ensureMessageStart()) return false;
+            if ((kind == .thinking and self.open_block_kind == .thinking) or
+                (kind == .text and self.open_block_kind == .text)) return true;
+            if (!self.closeOpenBlock()) return false;
+            self.active_block_idx = self.next_block_idx;
+            self.next_block_idx += 1;
+            self.open_block_kind = if (kind == .thinking) .thinking else .text;
+            var buf: [160]u8 = undefined;
+            const p = if (kind == .thinking)
+                std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"\"}}}}", .{self.active_block_idx}) catch return false
+            else
+                std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}", .{self.active_block_idx}) catch return false;
+            return self.sendNamedSse("content_block_start", p);
+        }
+
+        fn drainEvents(self: *AnthropicStreamCtx) bool {
+            defer {
+                for (self.events.items) |*ev| ev.deinit(self.allocator);
+                self.events.clearRetainingCapacity();
+            }
+            for (self.events.items) |ev| {
+                switch (ev) {
+                    .reasoning_delta => |s| {
+                        self.thinking_acc.appendSlice(self.allocator, s) catch return false;
+                        if (self.stream) {
+                            if (!self.ensureBlock(.thinking)) return false;
+                            var p: std.ArrayList(u8) = .empty;
+                            defer p.deinit(self.allocator);
+                            var nbuf: [32]u8 = undefined;
+                            p.appendSlice(self.allocator, "{\"type\":\"content_block_delta\",\"index\":") catch return false;
+                            p.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{self.active_block_idx}) catch "0") catch return false;
+                            p.appendSlice(self.allocator, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":") catch return false;
+                            ct.writeJsonString(self.allocator, &p, s) catch return false;
+                            p.appendSlice(self.allocator, "}}") catch return false;
+                            if (!self.sendNamedSse("content_block_delta", p.items)) return false;
+                        }
+                    },
+                    .content_delta, .commentary_delta => |s| {
+                        self.text_acc.appendSlice(self.allocator, s) catch return false;
+                        if (self.stream) {
+                            if (!self.ensureBlock(.text)) return false;
+                            var p: std.ArrayList(u8) = .empty;
+                            defer p.deinit(self.allocator);
+                            var nbuf: [32]u8 = undefined;
+                            p.appendSlice(self.allocator, "{\"type\":\"content_block_delta\",\"index\":") catch return false;
+                            p.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{self.active_block_idx}) catch "0") catch return false;
+                            p.appendSlice(self.allocator, ",\"delta\":{\"type\":\"text_delta\",\"text\":") catch return false;
+                            ct.writeJsonString(self.allocator, &p, s) catch return false;
+                            p.appendSlice(self.allocator, "}}") catch return false;
+                            if (!self.sendNamedSse("content_block_delta", p.items)) return false;
+                        }
+                    },
+                    .tool_call => |tc| {
+                        const tid = allocPrefixedId(self.allocator, "toolu_") catch return false;
+                        const nm = self.allocator.dupe(u8, tc.name) catch {
+                            self.allocator.free(tid);
+                            return false;
+                        };
+                        const args = self.allocator.dupe(u8, tc.arguments_json) catch {
+                            self.allocator.free(tid);
+                            self.allocator.free(nm);
+                            return false;
+                        };
+                        self.tool_calls.append(self.allocator, .{ .id = tid, .name = nm, .arguments = args }) catch {
+                            self.allocator.free(tid);
+                            self.allocator.free(nm);
+                            self.allocator.free(args);
+                            return false;
+                        };
+                        if (self.stream) {
+                            if (!self.ensureMessageStart()) return false;
+                            if (!self.closeOpenBlock()) return false;
+                            const idx = self.next_block_idx;
+                            self.next_block_idx += 1;
+                            var p: std.ArrayList(u8) = .empty;
+                            defer p.deinit(self.allocator);
+                            var nbuf: [32]u8 = undefined;
+                            p.appendSlice(self.allocator, "{\"type\":\"content_block_start\",\"index\":") catch return false;
+                            p.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{idx}) catch "0") catch return false;
+                            p.appendSlice(self.allocator, ",\"content_block\":{\"type\":\"tool_use\",\"id\":") catch return false;
+                            ct.writeJsonString(self.allocator, &p, tid) catch return false;
+                            p.appendSlice(self.allocator, ",\"name\":") catch return false;
+                            ct.writeJsonString(self.allocator, &p, nm) catch return false;
+                            p.appendSlice(self.allocator, ",\"input\":{}}}") catch return false;
+                            if (!self.sendNamedSse("content_block_start", p.items)) return false;
+
+                            p.clearRetainingCapacity();
+                            p.appendSlice(self.allocator, "{\"type\":\"content_block_delta\",\"index\":") catch return false;
+                            p.appendSlice(self.allocator, std.fmt.bufPrint(&nbuf, "{d}", .{idx}) catch "0") catch return false;
+                            p.appendSlice(self.allocator, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":") catch return false;
+                            ct.writeJsonString(self.allocator, &p, args) catch return false;
+                            p.appendSlice(self.allocator, "}}") catch return false;
+                            if (!self.sendNamedSse("content_block_delta", p.items)) return false;
+
+                            var sbuf: [96]u8 = undefined;
+                            const sp = std.fmt.bufPrint(&sbuf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{idx}) catch return false;
+                            if (!self.sendNamedSse("content_block_stop", sp)) return false;
+                        }
+                    },
+                }
+            }
+            for (self.stop_seqs) |sq| {
+                if (sq.len > 0 and std.mem.endsWith(u8, self.text_acc.items, sq)) {
+                    self.text_acc.shrinkRetainingCapacity(self.text_acc.items.len - sq.len);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        fn onTokenCallback(user_data: ?*anyopaque, token_id: u32) bool {
+            const self: *AnthropicStreamCtx = @ptrCast(@alignCast(user_data orelse return false));
+            if (self.stop_flag.load(.acquire)) return false;
+            self.tokens_seen += 1;
+            const piece = self.tokenizer.decodeSingle(token_id);
+            const keep_going = self.parser.feedToken(token_id, piece, &self.events) catch return false;
+            if (!self.drainEvents()) return false;
+            return keep_going;
+        }
+    };
+
+    fn handleAnthropicMessages(self: *Server, cfd: c_int, body_bytes: []const u8) void {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body_bytes, .{}) catch {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Malformed JSON request body");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Request body must be a JSON object");
+            return;
+        }
+        const root = parsed.value.object;
+        const model = jsonOptString(root, "model") orelse self.config.model_name;
+        const stream = jsonOptBool(root, "stream") orelse false;
+        const max_tokens = jsonOptU32(root, "max_tokens") orelse 1024;
+        const temperature = jsonOptF32(root, "temperature") orelse 0.0;
+        const top_p = jsonOptF32(root, "top_p") orelse 1.0;
+        const top_k = jsonOptU32(root, "top_k") orelse 0;
+        const seed = jsonOptU64(root, "seed");
+
+        var reasoning_effort: ct.ReasoningEffort = .low;
+        if (root.get("thinking")) |th| {
+            if (th == .object) {
+                if (jsonOptString(th.object, "type")) |tt| {
+                    if (std.mem.eql(u8, tt, "disabled")) {
+                        reasoning_effort = .low;
+                    } else if (std.mem.eql(u8, tt, "enabled")) {
+                        const bt = jsonOptU32(th.object, "budget_tokens") orelse 2048;
+                        reasoning_effort = if (bt >= 4096) .high else .medium;
+                    }
+                }
+            }
+        }
+
+        var stop_list: std.ArrayList([]const u8) = .empty;
+        defer stop_list.deinit(self.allocator);
+        if (root.get("stop_sequences")) |sv| {
+            if (sv == .array) {
+                for (sv.array.items) |it| {
+                    if (it == .string) stop_list.append(self.allocator, it.string) catch {};
+                }
+            }
+        }
+
+        var norm_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer norm_arena.deinit();
+        const na = norm_arena.allocator();
+
+        var oai_msgs: std.ArrayList(std.json.Value) = .empty;
+        if (root.get("system")) |sys_v| {
+            var sys_txt: std.ArrayList(u8) = .empty;
+            switch (sys_v) {
+                .string => |s| sys_txt.appendSlice(na, s) catch {},
+                .array => |arr| {
+                    for (arr.items) |blk| {
+                        if (blk == .object) {
+                            if (jsonOptString(blk.object, "text")) |t| {
+                                if (sys_txt.items.len > 0) sys_txt.append(na, '\n') catch {};
+                                sys_txt.appendSlice(na, t) catch {};
+                            }
+                        }
+                    }
+                },
+                else => {},
+            }
+            if (sys_txt.items.len > 0) {
+                var mobj: std.json.ObjectMap = .empty;
+                mobj.put(na, "role", .{ .string = "system" }) catch {};
+                mobj.put(na, "content", .{ .string = sys_txt.items }) catch {};
+                oai_msgs.append(na, .{ .object = mobj }) catch {};
+            }
+        }
+
+        const raw_msgs = root.get("messages") orelse {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Missing required field 'messages'");
+            return;
+        };
+        if (raw_msgs != .array or raw_msgs.array.items.len == 0) {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "'messages' must be a non-empty array");
+            return;
+        }
+        for (raw_msgs.array.items) |mv| {
+            if (mv != .object) continue;
+            const role = jsonOptString(mv.object, "role") orelse continue;
+            const cv = mv.object.get("content") orelse continue;
+            switch (cv) {
+                .string => |s| {
+                    var mobj: std.json.ObjectMap = .empty;
+                    mobj.put(na, "role", .{ .string = role }) catch {};
+                    mobj.put(na, "content", .{ .string = s }) catch {};
+                    oai_msgs.append(na, .{ .object = mobj }) catch {};
+                },
+                .array => |parts| {
+                    var oai_parts = std.json.Array.init(na);
+                    for (parts.items) |pv| {
+                        if (pv != .object) continue;
+                        const pt = jsonOptString(pv.object, "type") orelse "";
+                        if (std.mem.eql(u8, pt, "text")) {
+                            if (jsonOptString(pv.object, "text")) |t| {
+                                var pobj: std.json.ObjectMap = .empty;
+                                pobj.put(na, "type", .{ .string = "text" }) catch {};
+                                pobj.put(na, "text", .{ .string = t }) catch {};
+                                oai_parts.append(.{ .object = pobj }) catch {};
+                            }
+                        } else if (std.mem.eql(u8, pt, "image")) {
+                            if (pv.object.get("source")) |src| {
+                                if (src == .object) {
+                                    const mt = jsonOptString(src.object, "media_type") orelse "image/jpeg";
+                                    const data = jsonOptString(src.object, "data") orelse "";
+                                    if (data.len > 0) {
+                                        const data_uri = std.fmt.allocPrint(na, "data:{s};base64,{s}", .{ mt, data }) catch continue;
+                                        var iurl: std.json.ObjectMap = .empty;
+                                        iurl.put(na, "url", .{ .string = data_uri }) catch {};
+                                        var pobj: std.json.ObjectMap = .empty;
+                                        pobj.put(na, "type", .{ .string = "image_url" }) catch {};
+                                        pobj.put(na, "image_url", .{ .object = iurl }) catch {};
+                                        oai_parts.append(.{ .object = pobj }) catch {};
+                                    }
+                                }
+                            }
+                        } else if (std.mem.eql(u8, pt, "tool_result")) {
+                            const txt = if (pv.object.get("content")) |rc| switch (rc) {
+                                .string => |s| s,
+                                else => "",
+                            } else "";
+                            var pobj: std.json.ObjectMap = .empty;
+                            pobj.put(na, "type", .{ .string = "text" }) catch {};
+                            pobj.put(na, "text", .{ .string = txt }) catch {};
+                            oai_parts.append(.{ .object = pobj }) catch {};
+                        }
+                    }
+                    var mobj: std.json.ObjectMap = .empty;
+                    mobj.put(na, "role", .{ .string = role }) catch {};
+                    mobj.put(na, "content", .{ .array = oai_parts }) catch {};
+                    oai_msgs.append(na, .{ .object = mobj }) catch {};
+                },
+                else => {},
+            }
+        }
+
+        var norm_tools: ?std.json.Value = null;
+        if (root.get("tools")) |tv| {
+            if (tv == .array and tv.array.items.len > 0) {
+                var tarr = std.json.Array.init(na);
+                for (tv.array.items) |titem| {
+                    if (titem != .object) continue;
+                    const tname = jsonOptString(titem.object, "name") orelse continue;
+                    var fobj: std.json.ObjectMap = .empty;
+                    fobj.put(na, "name", .{ .string = tname }) catch {};
+                    if (jsonOptString(titem.object, "description")) |d| fobj.put(na, "description", .{ .string = d }) catch {};
+                    if (titem.object.get("input_schema")) |sc| fobj.put(na, "parameters", sc) catch {};
+                    var wrap: std.json.ObjectMap = .empty;
+                    wrap.put(na, "type", .{ .string = "function" }) catch {};
+                    wrap.put(na, "function", .{ .object = fobj }) catch {};
+                    tarr.append(.{ .object = wrap }) catch {};
+                }
+                if (tarr.items.len > 0) norm_tools = .{ .array = tarr };
+            }
+        }
+
+        var rendered = ct.render(self.allocator, oai_msgs.items, .{
+            .add_generation_prompt = true,
+            .reasoning_effort = reasoning_effort,
+            .tools = norm_tools,
+        }) catch {
+            sendErrorJson(self.allocator, cfd, "400 Bad Request", "invalid_request_error", "Invalid Anthropic messages payload");
+            return;
+        };
+        defer rendered.deinit(self.allocator);
+
+        const prompt_tokens = self.callbacks.tokenizer.encode(rendered.prompt, self.allocator) catch {
+            sendErrorJson(self.allocator, cfd, "500 Internal Server Error", "api_error", "Tokenization failed");
+            return;
+        };
+        defer self.allocator.free(prompt_tokens);
+
+        var id_buf: [48]u8 = undefined;
+        const msg_id = makePrefixedId(&id_buf, "msg_");
+
+        var actx = AnthropicStreamCtx{
+            .allocator = self.allocator,
+            .fd = cfd,
+            .stop_flag = &self.stopped,
+            .tokenizer = self.callbacks.tokenizer,
+            .parser = ct.OutputParser.init(self.allocator, norm_tools),
+            .stream = stream,
+            .msg_id = msg_id,
+            .model = model,
+            .stop_seqs = stop_list.items,
+        };
+        defer actx.deinit();
+
+        const gen_req = GenerateRequest{
+            .model = model,
+            .prompt = rendered.prompt,
+            .prompt_tokens = prompt_tokens,
+            .attachments = rendered.attachments,
+            .max_tokens = max_tokens,
+            .temperature = temperature,
+            .top_p = top_p,
+            .top_k = top_k,
+            .seed = seed,
+            .stop = stop_list.items,
+            .reasoning_effort = reasoning_effort,
+            .stream = stream,
+            .response_format = null,
+            .tools = norm_tools,
+        };
+
+        const gen_res = self.callbacks.generate_fn(
+            self.callbacks.ctx,
+            &gen_req,
+            &actx,
+            AnthropicStreamCtx.onTokenCallback,
+        ) catch |err| {
+            var ebuf: [128]u8 = undefined;
+            const emsg = std.fmt.bufPrint(&ebuf, "Generation failed: {s}", .{@errorName(err)}) catch "Generation failed";
+            if (!stream or !actx.sse_started) {
+                sendErrorJson(self.allocator, cfd, "500 Internal Server Error", "api_error", emsg);
+            }
+            return;
+        };
+
+        actx.parser.finish(&actx.events) catch {};
+        _ = actx.drainEvents();
+
+        const in_toks: u32 = gen_res.prompt_tokens;
+        const out_toks: u32 = if (gen_res.completion_tokens > 0) gen_res.completion_tokens else actx.tokens_seen;
+        const stop_reason: []const u8 = if (gen_res.finish_reason == .length)
+            "max_tokens"
+        else if (actx.tool_calls.items.len > 0)
+            "tool_use"
+        else
+            "end_turn";
+
+        if (stream) {
+            if (!actx.client_disconnected) {
+                _ = actx.ensureMessageStart();
+                _ = actx.closeOpenBlock();
+                var dbuf: [256]u8 = undefined;
+                const dp = std.fmt.bufPrint(
+                    &dbuf,
+                    "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\",\"stop_sequence\":null}},\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d}}}}}",
+                    .{ stop_reason, in_toks, out_toks },
+                ) catch return;
+                _ = actx.sendNamedSse("message_delta", dp);
+                _ = actx.sendNamedSse("message_stop", "{\"type\":\"message_stop\"}");
+            }
+        } else {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(self.allocator);
+            var nbuf: [96]u8 = undefined;
+            out.appendSlice(self.allocator, "{\"id\":") catch return;
+            ct.writeJsonString(self.allocator, &out, msg_id) catch return;
+            out.appendSlice(self.allocator, ",\"type\":\"message\",\"role\":\"assistant\",\"model\":") catch return;
+            ct.writeJsonString(self.allocator, &out, model) catch return;
+            out.appendSlice(self.allocator, ",\"content\":[") catch return;
+            var wrote_block = false;
+            if (actx.thinking_acc.items.len > 0) {
+                out.appendSlice(self.allocator, "{\"type\":\"thinking\",\"thinking\":") catch return;
+                ct.writeJsonString(self.allocator, &out, actx.thinking_acc.items) catch return;
+                out.append(self.allocator, '}') catch return;
+                wrote_block = true;
+            }
+            if (actx.text_acc.items.len > 0 or (!wrote_block and actx.tool_calls.items.len == 0)) {
+                if (wrote_block) out.append(self.allocator, ',') catch return;
+                out.appendSlice(self.allocator, "{\"type\":\"text\",\"text\":") catch return;
+                ct.writeJsonString(self.allocator, &out, actx.text_acc.items) catch return;
+                out.append(self.allocator, '}') catch return;
+                wrote_block = true;
+            }
+            for (actx.tool_calls.items) |tc| {
+                if (wrote_block) out.append(self.allocator, ',') catch return;
+                out.appendSlice(self.allocator, "{\"type\":\"tool_use\",\"id\":") catch return;
+                ct.writeJsonString(self.allocator, &out, tc.id) catch return;
+                out.appendSlice(self.allocator, ",\"name\":") catch return;
+                ct.writeJsonString(self.allocator, &out, tc.name) catch return;
+                out.appendSlice(self.allocator, ",\"input\":") catch return;
+                out.appendSlice(self.allocator, if (tc.arguments.len > 0) tc.arguments else "{}") catch return;
+                out.append(self.allocator, '}') catch return;
+                wrote_block = true;
+            }
+            out.appendSlice(self.allocator, "],\"stop_reason\":") catch return;
+            ct.writeJsonString(self.allocator, &out, stop_reason) catch return;
+            out.appendSlice(self.allocator, ",\"stop_sequence\":null,\"usage\":{") catch return;
+            out.appendSlice(self.allocator, std.fmt.bufPrint(
+                &nbuf,
+                "\"input_tokens\":{d},\"output_tokens\":{d}",
+                .{ in_toks, out_toks },
+            ) catch "") catch return;
+            out.appendSlice(self.allocator, "}}") catch return;
             sendJsonResponse(cfd, "200 OK", out.items);
         }
     }

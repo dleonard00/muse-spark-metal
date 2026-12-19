@@ -13,8 +13,12 @@ typedef struct RdmaContext RdmaContext;
 // Pre-registers 16 KiB page-aligned communication buffers (<= max_mr_size 15.6 MiB)
 // that can also be zero-copy wrapped as MTLBuffers.
 
-// Default chunk buffer size per slot: 8 MiB (well within Apple's 0xfa0000 = 15.625 MiB MR cap).
-#define RDMA_SLOT_BYTES (8u * 1024u * 1024u)
+// Default chunk buffer size per slot: 12 MiB (<= 15.625 MiB Apple TB5 MR cap;
+// 1 WQE x 3 MiB per rail across 4x TB5 rails -> 64 GB/s wire saturation, <= 3.5 MiB/rail RECV cap).
+#define RDMA_SLOT_BYTES (12u * 1024u * 1024u)
+// Max payload per slot when BOTH ping-pong slots are simultaneously armed in Zero-Barrier Streamed RDMA
+// (2 x 1.5 MiB/rail = 3.0 MiB/rail <= 3.5 MiB/rail posted-RECV cap).
+#define RDMA_STREAM_MAX_BYTES (6u * 1024u * 1024u)
 
 // Maximum Thunderbolt RDMA rails (4x TB5 on dual M5 Ultra Mac Studios).
 #define RDMA_MAX_RAILS 4
@@ -43,7 +47,17 @@ int rdma_num_rails(const RdmaContext* ctx);
 // for zero-copy Metal wrapping via mm_buf_wrap_nocopy().
 void* rdma_send_buf(RdmaContext* ctx);
 void* rdma_recv_buf(RdmaContext* ctx);
+void* rdma_send_buf_slot(RdmaContext* ctx, int slot);
+void* rdma_recv_buf_slot(RdmaContext* ctx, int slot);
 size_t rdma_slot_bytes(const RdmaContext* ctx);
+size_t rdma_stream_max_bytes(const RdmaContext* ctx);
+
+// Dual-Size Zero-Barrier Ping-Pong Streamed RDMA (62 layers x 2 = 124 AllReduces -> 1 barrier!).
+// Slot 0 carries o_proj (nbytes0), Slot 1 carries moe_down (nbytes1); both must be <= RDMA_STREAM_MAX_BYTES.
+// Strict lockstep order: Slot 0 -> repost(0) -> Slot 1 -> repost(1) -> ...; omit repost on final layer!
+int rdma_stream_begin_dual(RdmaContext* ctx, size_t nbytes0, size_t nbytes1);
+int rdma_stream_repost_recv(RdmaContext* ctx, int slot);
+int rdma_stream_allreduce_sum_bf16(RdmaContext* ctx, int slot, const uint16_t* in_ptr, uint16_t* out_ptr, size_t count);
 
 // Synchronous barrier across both ranks (over RDMA).
 int rdma_barrier(RdmaContext* ctx);

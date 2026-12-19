@@ -443,6 +443,18 @@ pub const KernelSet = struct {
     flash_prefill_gqa_gate_paged_v3: metal.Pipeline,
     gemm_nvfp4_nax_16x32: metal.Pipeline,
     gemm_nvfp4_nax_32x32: metal.Pipeline,
+    // Move 37 R2: Direct-Gather BM=128 Ws[64*136] 8-SG NVFP4 & BF16 MoE + BQ=64 BK=64 Direct-KV FlashPrefill v4
+    moe_build_work_tiles_128: metal.Pipeline,
+    moe_prefill_gate_up_swiglu_nvfp4_seg128: metal.Pipeline,
+    moe_prefill_down_nvfp4_seg128: metal.Pipeline,
+    moe_prefill_gate_up_swiglu_bf16_seg128: metal.Pipeline,
+    moe_prefill_down_bf16_seg128: metal.Pipeline,
+    flash_prefill_gqa_gate_v4: metal.Pipeline,
+    flash_prefill_gqa_gate_paged_v4: metal.Pipeline,
+    // Move 37 Whole-Expert EP=2 (8x less MoE RDMA + 2x fewer active experts/Mac + contiguous SSD loads!)
+    moe_build_expert_buckets_ep: metal.Pipeline,
+    moe_build_expert_buckets_ep_compact: metal.Pipeline,
+    post_expert_norm_combine_ep: metal.Pipeline,
 
     // Metal 4 argument table ring (4 disjoint slots matching CMD_RING=4 for race-free submitAsync!)
     at_ring: [4]metal.ArgTable,
@@ -698,6 +710,25 @@ pub const KernelSet = struct {
         errdefer p_nvfp4_16x32.deinit();
         const p_nvfp4_32x32 = try ctx.pipeline("gemm_nvfp4_nax_32x32");
         errdefer p_nvfp4_32x32.deinit();
+        const p_wt128 = try ctx.pipeline("moe_build_work_tiles_128");
+        errdefer p_wt128.deinit();
+        const p_mp_gu_nv_s128 = try ctx.pipeline("moe_prefill_gate_up_swiglu_nvfp4_seg128");
+        errdefer p_mp_gu_nv_s128.deinit();
+        const p_mp_dn_nv_s128 = try ctx.pipeline("moe_prefill_down_nvfp4_seg128");
+        errdefer p_mp_dn_nv_s128.deinit();
+        const p_mp_gu_bf_s128 = try ctx.pipeline("moe_prefill_gate_up_swiglu_bf16_seg128");
+        errdefer p_mp_gu_bf_s128.deinit();
+        const p_mp_dn_bf_s128 = try ctx.pipeline("moe_prefill_down_bf16_seg128");
+        errdefer p_mp_dn_bf_s128.deinit();
+        const p_fp_v4 = try ctx.pipeline("flash_prefill_gqa_gate_v4");
+        errdefer p_fp_v4.deinit();
+        const p_fp_pg_v4 = try ctx.pipeline("flash_prefill_gqa_gate_paged_v4");
+        errdefer p_fp_pg_v4.deinit();
+        const p_mb_ep = try ctx.pipeline("moe_build_expert_buckets_ep");
+        const p_mb_ep_c = try ctx.pipeline("moe_build_expert_buckets_ep_compact");
+        errdefer p_mb_ep.deinit();
+        const p_post_ep = try ctx.pipeline("post_expert_norm_combine_ep");
+        errdefer p_post_ep.deinit();
 
         const sw = p_gemm_bf16.simdWidth();
 
@@ -815,6 +846,16 @@ pub const KernelSet = struct {
             .flash_prefill_gqa_gate_paged_v3 = p_fp_pg_v3,
             .gemm_nvfp4_nax_16x32 = p_nvfp4_16x32,
             .gemm_nvfp4_nax_32x32 = p_nvfp4_32x32,
+            .moe_build_work_tiles_128 = p_wt128,
+            .moe_prefill_gate_up_swiglu_nvfp4_seg128 = p_mp_gu_nv_s128,
+            .moe_prefill_down_nvfp4_seg128 = p_mp_dn_nv_s128,
+            .moe_prefill_gate_up_swiglu_bf16_seg128 = p_mp_gu_bf_s128,
+            .moe_prefill_down_bf16_seg128 = p_mp_dn_bf_s128,
+            .flash_prefill_gqa_gate_v4 = p_fp_v4,
+            .flash_prefill_gqa_gate_paged_v4 = p_fp_pg_v4,
+            .moe_build_expert_buckets_ep = p_mb_ep,
+            .moe_build_expert_buckets_ep_compact = p_mb_ep_c,
+            .post_expert_norm_combine_ep = p_post_ep,
             .at_ring = at_ring,
             .at_idx = 0,
             .at = at,
@@ -936,6 +977,16 @@ pub const KernelSet = struct {
         self.flash_prefill_gqa_gate_paged_v3.deinit();
         self.gemm_nvfp4_nax_16x32.deinit();
         self.gemm_nvfp4_nax_32x32.deinit();
+        self.moe_build_work_tiles_128.deinit();
+        self.moe_prefill_gate_up_swiglu_nvfp4_seg128.deinit();
+        self.moe_prefill_down_nvfp4_seg128.deinit();
+        self.moe_prefill_gate_up_swiglu_bf16_seg128.deinit();
+        self.moe_prefill_down_bf16_seg128.deinit();
+        self.flash_prefill_gqa_gate_v4.deinit();
+        self.flash_prefill_gqa_gate_paged_v4.deinit();
+        self.moe_build_expert_buckets_ep.deinit();
+        self.moe_build_expert_buckets_ep_compact.deinit();
+        self.post_expert_norm_combine_ep.deinit();
         for (self.at_ring) |at_slot| at_slot.deinit();
     }
 
@@ -1975,6 +2026,62 @@ pub const KernelSet = struct {
         ctx.setPipeline(self.flash_prefill_gqa_gate_paged_v3);
         ctx.setArgTable(self.at);
         ctx.dispatchTg(ceilDiv(params.B, 32), params.HQ, 1, self.nax_simd_width * 4, 1, 1);
+    }
+
+    pub fn dispatchFlashPrefillGqaGateV4(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        q_addr: u64,
+        k_cache_addr: u64,
+        v_cache_addr: u64,
+        k_scales_addr: u64,
+        v_scales_addr: u64,
+        gate_addr: u64,
+        out_addr: u64,
+        params: FlashPrefillParams,
+    ) void {
+        tiger.assertAlways(params.B > 0 and params.HQ > 0 and params.HK > 0 and (params.HQ % params.HK == 0), "flash_prefill_v4 dims");
+        const p_addr = ctx.pushConstants(FlashPrefillParams, &params);
+        self.at.setAddr(0, q_addr);
+        self.at.setAddr(1, k_cache_addr);
+        self.at.setAddr(2, v_cache_addr);
+        self.at.setAddr(3, k_scales_addr);
+        self.at.setAddr(4, v_scales_addr);
+        self.at.setAddr(5, gate_addr);
+        self.at.setAddr(6, out_addr);
+        self.at.setAddr(7, p_addr);
+        ctx.setPipeline(self.flash_prefill_gqa_gate_v4);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.B, 64), params.HQ, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub fn dispatchFlashPrefillGqaGatePagedV4(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        q_addr: u64,
+        k_cache_addr: u64,
+        v_cache_addr: u64,
+        k_scales_addr: u64,
+        v_scales_addr: u64,
+        gate_addr: u64,
+        out_addr: u64,
+        page_table_addr: u64,
+        params: FlashPrefillPagedParams,
+    ) void {
+        tiger.assertAlways(params.B > 0 and params.HQ > 0 and params.HK > 0 and (params.HQ % params.HK == 0), "flash_prefill_paged_v4 dims");
+        const p_addr = ctx.pushConstants(FlashPrefillPagedParams, &params);
+        self.at.setAddr(0, q_addr);
+        self.at.setAddr(1, k_cache_addr);
+        self.at.setAddr(2, v_cache_addr);
+        self.at.setAddr(3, k_scales_addr);
+        self.at.setAddr(4, v_scales_addr);
+        self.at.setAddr(5, gate_addr);
+        self.at.setAddr(6, out_addr);
+        self.at.setAddr(7, page_table_addr);
+        self.at.setAddr(8, p_addr);
+        ctx.setPipeline(self.flash_prefill_gqa_gate_paged_v4);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.B, 64), params.HQ, 1, self.nax_simd_width * 8, 1, 1);
     }
 
     pub fn dispatchNormAddNorm(
@@ -3723,6 +3830,245 @@ pub const KernelSet = struct {
         ctx.setPipeline(self.moe_prefill_down_nvfp4_bm64_flat);
         ctx.setArgTable(self.at);
         ctx.dispatchTg(ceilDiv(params.N, 64), max_tiles, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub fn dispatchMoeBuildWorkTiles128(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        expert_offs_addr: u64,
+        work_tiles_addr: u64,
+        total_routes: u32,
+        num_experts: u32,
+    ) void {
+        tiger.assertAlways(num_experts > 0 and num_experts <= 256, "moe_build_work_tiles_128 num_experts <= 256");
+        const p = MoeBucketParams{ .total_routes = total_routes, .num_experts = num_experts };
+        const p_addr = ctx.pushConstants(MoeBucketParams, &p);
+        self.at.setAddr(0, expert_offs_addr);
+        self.at.setAddr(1, work_tiles_addr);
+        self.at.setAddr(2, p_addr);
+        ctx.setPipeline(self.moe_build_work_tiles_128);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(1, 1, 1, 256, 1, 1);
+    }
+
+    pub fn dispatchMoePrefillGateUpSwigluNvfp4Seg128(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        x_addr: u64,
+        expert_offs_addr: u64,
+        sorted_rts_addr: u64,
+        gate_up_w_addr: u64,
+        gate_up_sc_addr: u64,
+        gate_up_s2_addr: u64,
+        mid_sorted_addr: u64,
+        work_tiles_addr: u64,
+        max_tiles: u32,
+        params: MoePrefillParams,
+    ) void {
+        const p_addr = ctx.pushConstants(MoePrefillParams, &params);
+        self.at.setAddr(0, x_addr);
+        self.at.setAddr(1, expert_offs_addr);
+        self.at.setAddr(2, sorted_rts_addr);
+        self.at.setAddr(3, gate_up_w_addr);
+        self.at.setAddr(4, gate_up_sc_addr);
+        self.at.setAddr(5, gate_up_s2_addr);
+        self.at.setAddr(6, mid_sorted_addr);
+        self.at.setAddr(7, work_tiles_addr);
+        self.at.setAddr(8, p_addr);
+        ctx.setPipeline(self.moe_prefill_gate_up_swiglu_nvfp4_seg128);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.N, 32), max_tiles, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub fn dispatchMoePrefillDownNvfp4Seg128(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        mid_sorted_addr: u64,
+        expert_offs_addr: u64,
+        sorted_rts_addr: u64,
+        down_w_addr: u64,
+        down_scales_addr: u64,
+        down_scale2_addr: u64,
+        out_addr: u64,
+        work_tiles_addr: u64,
+        max_tiles: u32,
+        params: MoePrefillParams,
+    ) void {
+        const p_addr = ctx.pushConstants(MoePrefillParams, &params);
+        self.at.setAddr(0, mid_sorted_addr);
+        self.at.setAddr(1, expert_offs_addr);
+        self.at.setAddr(2, sorted_rts_addr);
+        self.at.setAddr(3, down_w_addr);
+        self.at.setAddr(4, down_scales_addr);
+        self.at.setAddr(5, down_scale2_addr);
+        self.at.setAddr(6, out_addr);
+        self.at.setAddr(7, work_tiles_addr);
+        self.at.setAddr(8, p_addr);
+        ctx.setPipeline(self.moe_prefill_down_nvfp4_seg128);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.N, 64), max_tiles, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub fn dispatchMoePrefillGateUpSwigluBf16Seg128(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        x_addr: u64,
+        expert_offs_addr: u64,
+        sorted_rts_addr: u64,
+        gate_up_w_addr: u64,
+        mid_sorted_addr: u64,
+        work_tiles_addr: u64,
+        max_tiles: u32,
+        params: MoePrefillParams,
+    ) void {
+        const p_addr = ctx.pushConstants(MoePrefillParams, &params);
+        self.at.setAddr(0, x_addr);
+        self.at.setAddr(1, expert_offs_addr);
+        self.at.setAddr(2, sorted_rts_addr);
+        self.at.setAddr(3, gate_up_w_addr);
+        self.at.setAddr(4, mid_sorted_addr);
+        self.at.setAddr(5, work_tiles_addr);
+        self.at.setAddr(6, p_addr);
+        ctx.setPipeline(self.moe_prefill_gate_up_swiglu_bf16_seg128);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.N, 32), max_tiles, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub fn dispatchMoePrefillDownBf16Seg128(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        mid_sorted_addr: u64,
+        expert_offs_addr: u64,
+        sorted_rts_addr: u64,
+        down_w_addr: u64,
+        out_addr: u64,
+        work_tiles_addr: u64,
+        max_tiles: u32,
+        params: MoePrefillParams,
+    ) void {
+        const p_addr = ctx.pushConstants(MoePrefillParams, &params);
+        self.at.setAddr(0, mid_sorted_addr);
+        self.at.setAddr(1, expert_offs_addr);
+        self.at.setAddr(2, sorted_rts_addr);
+        self.at.setAddr(3, down_w_addr);
+        self.at.setAddr(4, out_addr);
+        self.at.setAddr(5, work_tiles_addr);
+        self.at.setAddr(6, p_addr);
+        ctx.setPipeline(self.moe_prefill_down_bf16_seg128);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(ceilDiv(params.N, 64), max_tiles, 1, self.nax_simd_width * 8, 1, 1);
+    }
+
+    pub const MoeBucketEpParams = extern struct {
+        total_routes: u32,
+        num_local_experts: u32,
+        rank: u32,
+        world_size: u32 = 2,
+    };
+
+    pub const PostExpertCombineEpParams = extern struct {
+        B: u32,
+        K: u32 = constants.TOP_K,
+        D: u32 = constants.MOE_HIDDEN_SIZE,
+        eps: f32 = constants.RMS_NORM_EPS,
+        rank: u32,
+        world_size: u32 = 2,
+        _pad0: u32 = 0,
+        _pad1: u32 = 0,
+    };
+
+    pub fn dispatchMoeBuildBucketsEp(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        inds_addr: u64,
+        offsets_addr: u64,
+        sorted_routes_addr: u64,
+        total_routes: u32,
+        num_local_experts: u32,
+        rank: u32,
+    ) void {
+        tiger.assertAlways(num_local_experts > 0 and num_local_experts <= 256, "moe_build_buckets_ep num_local_experts <= 256");
+        const p = MoeBucketEpParams{
+            .total_routes = total_routes,
+            .num_local_experts = num_local_experts,
+            .rank = rank,
+            .world_size = 2,
+        };
+        const p_addr = ctx.pushConstants(MoeBucketEpParams, &p);
+        self.at.setAddr(0, inds_addr);
+        self.at.setAddr(1, offsets_addr);
+        self.at.setAddr(2, sorted_routes_addr);
+        self.at.setAddr(3, p_addr);
+        ctx.setPipeline(self.moe_build_expert_buckets_ep);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(1, 1, 1, 256, 1, 1);
+    }
+
+    pub const MoeBucketEpCompactParams = extern struct {
+        total_routes: u32,
+        num_local_experts: u32,
+        grid_x_gu: u32,
+        grid_x_dn: u32,
+        rank: u32,
+        world_size: u32 = 2,
+        _pad0: u32 = 0,
+        _pad1: u32 = 0,
+    };
+
+    pub fn dispatchMoeBuildBucketsEpCompact(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        inds_addr: u64,
+        offsets_addr: u64,
+        sorted_routes_addr: u64,
+        indirect_args_addr: u64,
+        total_routes: u32,
+        num_local_experts: u32,
+        grid_x_gu: u32,
+        grid_x_dn: u32,
+        rank: u32,
+    ) void {
+        tiger.assertAlways(num_local_experts > 0 and num_local_experts <= 256, "moe_build_buckets_ep_compact num_local_experts <= 256");
+        const p = MoeBucketEpCompactParams{
+            .total_routes = total_routes,
+            .num_local_experts = num_local_experts,
+            .grid_x_gu = grid_x_gu,
+            .grid_x_dn = grid_x_dn,
+            .rank = rank,
+            .world_size = 2,
+        };
+        const p_addr = ctx.pushConstants(MoeBucketEpCompactParams, &p);
+        self.at.setAddr(0, inds_addr);
+        self.at.setAddr(1, offsets_addr);
+        self.at.setAddr(2, sorted_routes_addr);
+        self.at.setAddr(3, indirect_args_addr);
+        self.at.setAddr(4, p_addr);
+        ctx.setPipeline(self.moe_build_expert_buckets_ep_compact);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(1, 1, 1, 256, 1, 1);
+    }
+
+    pub fn dispatchPostExpertNormCombineEp(
+        self: *const KernelSet,
+        ctx: *metal.Context,
+        experts_addr: u64,
+        expert_inds_addr: u64,
+        weights_addr: u64,
+        norm_w_addr: u64,
+        out_addr: u64,
+        params: PostExpertCombineEpParams,
+    ) void {
+        tiger.assertAlways(params.B > 0 and params.K > 0 and params.D > 0, "post_expert_norm_combine_ep positive dims");
+        const p_addr = ctx.pushConstants(PostExpertCombineEpParams, &params);
+        self.at.setAddr(0, experts_addr);
+        self.at.setAddr(1, expert_inds_addr);
+        self.at.setAddr(2, weights_addr);
+        self.at.setAddr(3, norm_w_addr);
+        self.at.setAddr(4, out_addr);
+        self.at.setAddr(5, p_addr);
+        ctx.setPipeline(self.post_expert_norm_combine_ep);
+        ctx.setArgTable(self.at);
+        ctx.dispatchTg(params.B, 1, 1, 1024, 1, 1);
     }
 
     pub fn dispatchMoePrefillGateUpSwigluBf16Fused(self: *const KernelSet, ctx: *metal.Context, x_addr: u64, expert_offs_addr: u64, sorted_rts_addr: u64, gate_up_w_addr: u64, mid_addr: u64, indirect_addr: ?u64, params_in: MoePrefillParams) void {
@@ -6707,5 +7053,239 @@ test "P16 GPU parity: FP4_PAIR_H + fp8_e4m3_to_half, 4-SG NVFP4 NAX 32x32, 2-SG/
 
         for (mid_ref.slice(u16), mid_v3.slice(u16)) |a, b| try std.testing.expectEqual(a, b);
         for (out_ref.slice(u16), out_v3.slice(u16)) |a, b| try std.testing.expectEqual(a, b);
+    }
+}
+
+
+test "Move 37 R2 GPU parity: NVFP4 seg128, BF16 seg128, and FlashPrefill v4" {
+    var ctx = try metal.Context.init("zig-out/bin/muse_spark.metallib");
+    defer ctx.deinit();
+    var ks = try KernelSet.init(&ctx);
+    defer ks.deinit();
+
+    const bf16ToF32 = struct {
+        fn f(v: u16) f32 {
+            return @bitCast(@as(u32, v) << 16);
+        }
+    }.f;
+    const e4m3_samples = [_]u8{ 0x20, 0x28, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x44 };
+
+    // 1. NVFP4 seg128 (BM=128 BK=128) parity vs NVFP4 bm64_flat across multi-tile + tail experts
+    {
+        const B: u32 = 140;
+        const E: u32 = 4;
+        const K_m: u32 = 256;
+        const N_m: u32 = 128;
+        const max_tiles_64: u32 = E + (B * 8) / 64 + 2;
+        const max_tiles_128: u32 = E + (B * 8 + 127) / 128 + 2;
+
+        const x_b = try ctx.allocBuf(@as(usize, B) * K_m * 2);
+        defer ctx.freeBuf(x_b);
+        const inds_b = try ctx.allocBuf(@as(usize, B) * 8 * 4);
+        defer ctx.freeBuf(inds_b);
+        const offs_b = try ctx.allocBuf((E + 2) * 4);
+        defer ctx.freeBuf(offs_b);
+        const srts_b = try ctx.allocBuf(@as(usize, B) * 8 * 4);
+        defer ctx.freeBuf(srts_b);
+        const wt64_b = try ctx.allocBuf(@as(usize, max_tiles_64 + 4) * 8);
+        defer ctx.freeBuf(wt64_b);
+        const wt128_b = try ctx.allocBuf(@as(usize, max_tiles_128 + 4) * 8);
+        defer ctx.freeBuf(wt128_b);
+        const gu_w = try ctx.allocBuf(@as(usize, E) * 2 * N_m * (K_m / 2));
+        defer ctx.freeBuf(gu_w);
+        const gu_sc = try ctx.allocBuf(@as(usize, E) * N_m * (K_m / 16) * 2);
+        defer ctx.freeBuf(gu_sc);
+        const gu_s2 = try ctx.allocBuf(E * 8);
+        defer ctx.freeBuf(gu_s2);
+        const mid_ref = try ctx.allocBuf(@as(usize, B) * 8 * N_m * 2);
+        defer ctx.freeBuf(mid_ref);
+        const mid_s128 = try ctx.allocBuf(@as(usize, B) * 8 * N_m * 2);
+        defer ctx.freeBuf(mid_s128);
+        const dn_w = try ctx.allocBuf(@as(usize, E) * K_m * (N_m / 2));
+        defer ctx.freeBuf(dn_w);
+        const dn_sc = try ctx.allocBuf(@as(usize, E) * K_m * (N_m / 16));
+        defer ctx.freeBuf(dn_sc);
+        const dn_s2 = try ctx.allocBuf(E * 4);
+        defer ctx.freeBuf(dn_s2);
+        const out_ref = try ctx.allocBuf(@as(usize, B) * 8 * K_m * 2);
+        defer ctx.freeBuf(out_ref);
+        const out_s128 = try ctx.allocBuf(@as(usize, B) * 8 * K_m * 2);
+        defer ctx.freeBuf(out_s128);
+        try ctx.commitResidency();
+
+        var st: u64 = 0x3702_CAFE_BABE_1234;
+        for (x_b.slice(u16)) |*v| {
+            st = st *% 6364136223846793005 +% 1;
+            const sign: u16 = if ((st & 1) != 0) 0x8000 else 0;
+            v.* = sign | 0x3C00 | @as(u16, @intCast((st >> 56) & 0x3F));
+        }
+        // Skewed expert counts: e=0 gets >256 routes (multi-tile), e=1 ~200, e=2 ~40, e=3 ~11 (<16 live!)
+        for (inds_b.slice(u32), 0..) |*v, idx| {
+            const m = idx % 100;
+            v.* = if (m < 55) 0 else if (m < 88) 1 else if (m < 98) 2 else 3;
+        }
+        for (gu_w.contents()[0..gu_w.size()], 0..) |*b, idx| b.* = @intCast((idx * 37 + 11) & 0xFF);
+        for (gu_sc.contents()[0..gu_sc.size()], 0..) |*b, idx| b.* = e4m3_samples[idx % e4m3_samples.len];
+        for (gu_s2.slice(f32)) |*v| v.* = 0.125;
+        for (dn_w.contents()[0..dn_w.size()], 0..) |*b, idx| b.* = @intCast((idx * 53 + 7) & 0xFF);
+        for (dn_sc.contents()[0..dn_sc.size()], 0..) |*b, idx| b.* = e4m3_samples[(idx + 3) % e4m3_samples.len];
+        for (dn_s2.slice(f32)) |*v| v.* = 0.125;
+
+        const gu_p = MoePrefillParams{ .B = B, .N = N_m, .K = K_m, .top_k = 8, .num_experts = E, .group_size = 16 };
+        const dn_p = MoePrefillParams{ .B = B, .N = K_m, .K = N_m, .top_k = 8, .num_experts = E, .group_size = 16 };
+
+        try ctx.cmdBegin();
+        try ctx.encBegin();
+        ks.dispatchMoeBuildBuckets(&ctx, inds_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), B * 8, E);
+        ctx.barrier();
+        ks.dispatchMoeBuildWorkTiles(&ctx, offs_b.gpuAddr(), wt64_b.gpuAddr(), B * 8, E);
+        ks.dispatchMoeBuildWorkTiles128(&ctx, offs_b.gpuAddr(), wt128_b.gpuAddr(), B * 8, E);
+        ctx.barrier();
+        ks.dispatchMoePrefillGateUpSwigluNvfp4Bm64Flat(&ctx, x_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), gu_w.gpuAddr(), gu_sc.gpuAddr(), gu_s2.gpuAddr(), mid_ref.gpuAddr(), wt64_b.gpuAddr(), max_tiles_64, gu_p);
+        ks.dispatchMoePrefillGateUpSwigluNvfp4Seg128(&ctx, x_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), gu_w.gpuAddr(), gu_sc.gpuAddr(), gu_s2.gpuAddr(), mid_s128.gpuAddr(), wt128_b.gpuAddr(), max_tiles_128, gu_p);
+        ctx.barrier();
+        ks.dispatchMoePrefillDownNvfp4Bm64Flat(&ctx, mid_ref.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w.gpuAddr(), dn_sc.gpuAddr(), dn_s2.gpuAddr(), out_ref.gpuAddr(), wt64_b.gpuAddr(), max_tiles_64, dn_p);
+        ks.dispatchMoePrefillDownNvfp4Seg128(&ctx, mid_s128.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w.gpuAddr(), dn_sc.gpuAddr(), dn_s2.gpuAddr(), out_s128.gpuAddr(), wt128_b.gpuAddr(), max_tiles_128, dn_p);
+        ctx.encEnd();
+        try ctx.submitAndWaitFast();
+
+        var max_diff: f32 = 0.0;
+        for (out_ref.slice(u16), out_s128.slice(u16)) |a, b| {
+            const d = @abs(bf16ToF32(a) - bf16ToF32(b));
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff <= 1e-2);
+    }
+
+    // 2. BF16 seg128 (L0/L61) parity vs BF16 fused reference
+    {
+        const B: u32 = 96;
+        const E: u32 = 4;
+        const K_m: u32 = 128;
+        const N_m: u32 = 64;
+        const max_tiles_128: u32 = E + (B * 8 + 127) / 128 + 2;
+
+        const x_b = try ctx.allocBuf(@as(usize, B) * K_m * 2);
+        defer ctx.freeBuf(x_b);
+        const inds_b = try ctx.allocBuf(@as(usize, B) * 8 * 4);
+        defer ctx.freeBuf(inds_b);
+        const offs_b = try ctx.allocBuf((E + 2) * 4);
+        defer ctx.freeBuf(offs_b);
+        const srts_b = try ctx.allocBuf(@as(usize, B) * 8 * 4);
+        defer ctx.freeBuf(srts_b);
+        const wt128_b = try ctx.allocBuf(@as(usize, max_tiles_128 + 4) * 8);
+        defer ctx.freeBuf(wt128_b);
+        const gu_w = try ctx.allocBuf(@as(usize, E) * 2 * N_m * K_m * 2);
+        defer ctx.freeBuf(gu_w);
+        const mid_ref = try ctx.allocBuf(@as(usize, B) * 8 * N_m * 2);
+        defer ctx.freeBuf(mid_ref);
+        const mid_s128 = try ctx.allocBuf(@as(usize, B) * 8 * N_m * 2);
+        defer ctx.freeBuf(mid_s128);
+        const dn_w = try ctx.allocBuf(@as(usize, E) * K_m * N_m * 2);
+        defer ctx.freeBuf(dn_w);
+        const out_ref = try ctx.allocBuf(@as(usize, B) * 8 * K_m * 2);
+        defer ctx.freeBuf(out_ref);
+        const out_s128 = try ctx.allocBuf(@as(usize, B) * 8 * K_m * 2);
+        defer ctx.freeBuf(out_s128);
+        try ctx.commitResidency();
+
+        var st: u64 = 0x3702_BEEF_1111_2222;
+        for (x_b.slice(u16)) |*v| {
+            st = st *% 6364136223846793005 +% 1;
+            const sign: u16 = if ((st & 1) != 0) 0x8000 else 0;
+            v.* = sign | 0x3C00 | @as(u16, @intCast((st >> 56) & 0x1F));
+        }
+        for (inds_b.slice(u32), 0..) |*v, idx| v.* = @intCast((idx * 3 + 1) % E);
+        for (gu_w.slice(u16)) |*v| {
+            st = st *% 6364136223846793005 +% 1;
+            const sign: u16 = if ((st & 1) != 0) 0x8000 else 0;
+            v.* = sign | 0x3B00 | @as(u16, @intCast((st >> 56) & 0x1F));
+        }
+        for (dn_w.slice(u16)) |*v| {
+            st = st *% 6364136223846793005 +% 1;
+            const sign: u16 = if ((st & 1) != 0) 0x8000 else 0;
+            v.* = sign | 0x3B00 | @as(u16, @intCast((st >> 56) & 0x1F));
+        }
+
+        const gu_p = MoePrefillParams{ .B = B, .N = N_m, .K = K_m, .top_k = 8, .num_experts = E, .group_size = 16 };
+        const dn_p = MoePrefillParams{ .B = B, .N = K_m, .K = N_m, .top_k = 8, .num_experts = E, .group_size = 16 };
+
+        try ctx.cmdBegin();
+        try ctx.encBegin();
+        ks.dispatchMoeBuildBuckets(&ctx, inds_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), B * 8, E);
+        ctx.barrier();
+        ks.dispatchMoeBuildWorkTiles128(&ctx, offs_b.gpuAddr(), wt128_b.gpuAddr(), B * 8, E);
+        ctx.barrier();
+        ks.dispatchMoePrefillGateUpSwigluBf16Fused(&ctx, x_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), gu_w.gpuAddr(), mid_ref.gpuAddr(), null, gu_p);
+        ks.dispatchMoePrefillGateUpSwigluBf16Seg128(&ctx, x_b.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), gu_w.gpuAddr(), mid_s128.gpuAddr(), wt128_b.gpuAddr(), max_tiles_128, gu_p);
+        ctx.barrier();
+        ks.dispatchMoePrefillDownBf16(&ctx, mid_ref.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w.gpuAddr(), out_ref.gpuAddr(), dn_p);
+        ks.dispatchMoePrefillDownBf16Seg128(&ctx, mid_s128.gpuAddr(), offs_b.gpuAddr(), srts_b.gpuAddr(), dn_w.gpuAddr(), out_s128.gpuAddr(), wt128_b.gpuAddr(), max_tiles_128, dn_p);
+        ctx.encEnd();
+        try ctx.submitAndWaitFast();
+
+        var max_diff: f32 = 0.0;
+        for (out_ref.slice(u16), out_s128.slice(u16)) |a, b| {
+            const d = @abs(bf16ToF32(a) - bf16ToF32(b));
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff <= 1e-2);
+    }
+
+    // 3. FlashPrefill v4 (BQ=64 BK=64 Direct-KV) parity vs v3
+    {
+        const B: u32 = 192;
+        const HQ: u32 = 16;
+        const HK: u32 = 2;
+        const cap: u32 = 256;
+        const q_b = try ctx.allocBuf(@as(usize, B) * HQ * 64 * 2);
+        defer ctx.freeBuf(q_b);
+        const k_b = try ctx.allocBuf(@as(usize, HK) * cap * 64 * 2);
+        defer ctx.freeBuf(k_b);
+        const v_b = try ctx.allocBuf(@as(usize, HK) * cap * 64 * 2);
+        defer ctx.freeBuf(v_b);
+        const g_b = try ctx.allocBuf(@as(usize, B) * HQ * 64 * 2);
+        defer ctx.freeBuf(g_b);
+        const o_v3 = try ctx.allocBuf(@as(usize, B) * HQ * 64 * 2);
+        defer ctx.freeBuf(o_v3);
+        const o_v4 = try ctx.allocBuf(@as(usize, B) * HQ * 64 * 2);
+        defer ctx.freeBuf(o_v4);
+        const dum = try ctx.allocBuf(64);
+        defer ctx.freeBuf(dum);
+        try ctx.commitResidency();
+
+        var st: u64 = 0x3702_F4F4_9999_AAAA;
+        for ([_]metal.Buffer{ q_b, k_b, v_b, g_b }) |buf| {
+            for (buf.slice(u16)) |*v| {
+                st = st *% 6364136223846793005 +% 1;
+                const sign: u16 = if ((st & 1) != 0) 0x8000 else 0;
+                v.* = sign | 0x3E00 | @as(u16, @intCast((st >> 56) & 0x3F));
+            }
+        }
+        const fp = FlashPrefillParams{
+            .B = B,
+            .HQ = HQ,
+            .HK = HK,
+            .pos_offset = 64,
+            .kv_capacity = cap,
+            .is_sliding = 0,
+            .kv_mode = 0,
+            .gate_row_stride = HQ * 64,
+            .gate_col_offset = 0,
+        };
+
+        try ctx.cmdBegin();
+        try ctx.encBegin();
+        ks.dispatchFlashPrefillGqaGateV3(&ctx, q_b.gpuAddr(), k_b.gpuAddr(), v_b.gpuAddr(), dum.gpuAddr(), dum.gpuAddr(), g_b.gpuAddr(), o_v3.gpuAddr(), fp);
+        ks.dispatchFlashPrefillGqaGateV4(&ctx, q_b.gpuAddr(), k_b.gpuAddr(), v_b.gpuAddr(), dum.gpuAddr(), dum.gpuAddr(), g_b.gpuAddr(), o_v4.gpuAddr(), fp);
+        ctx.encEnd();
+        try ctx.submitAndWaitFast();
+
+        var max_diff: f32 = 0.0;
+        for (o_v3.slice(u16), o_v4.slice(u16)) |a, b| {
+            const d = @abs(bf16ToF32(a) - bf16ToF32(b));
+            if (d > max_diff) max_diff = d;
+        }
+        try std.testing.expect(max_diff <= 2e-2);
     }
 }

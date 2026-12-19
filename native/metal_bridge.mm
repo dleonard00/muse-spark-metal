@@ -43,6 +43,9 @@ static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
 struct MMContext {
     id<MTLDevice> device;
     id<MTLLibrary> library;
+    id<MTLLibrary> extra_libs[8];
+    int num_extra_libs;
+    id<NSObject> latency_activity;
     id<MTL4CommandQueue> queue;
     id<MTL4CommandAllocator> allocators[CMD_RING];
     id<MTL4CommandBuffer> cmdbufs[CMD_RING];
@@ -65,20 +68,104 @@ extern "C" {
 
 MMContext* mm_init(const char* metallib_path) {
     @autoreleasepool {
+        // Prevent macOS App Nap / SSH background-session AGX GPU DVFS downclocking on Rank 0 & Rank 1!
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        id<NSObject> latency_act = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"muse-spark-metal TP=2 realtime Metal4 inference"];
+
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             fprintf(stderr, "[metal] MTLCreateSystemDefaultDevice() failed\n");
+            [[NSProcessInfo processInfo] endActivity:latency_act];
             return nullptr;
         }
 
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
-        if (metallib_path && metallib_path[0] != '\0') {
+        id<MTLLibrary> extra_libs[8] = { nil };
+        int num_extra_libs = 0;
+        const char* force_rt = getenv("MUSE_RUNTIME_METAL");
+        bool want_runtime = (force_rt && force_rt[0] == '1');
+        if (!want_runtime && metallib_path && metallib_path[0] != '\0') {
             NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
             lib = [dev newLibraryWithURL:url error:&err];
             if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                fprintf(stderr, "[metal] Could not load metallib '%s' (%s); falling back to Zero-Xcode runtime Metal 4.1 compiler...\n",
+                        metallib_path, err ? err.localizedDescription.UTF8String : "not found");
+                want_runtime = true;
+            }
+        }
+        if (want_runtime && !lib) {
+            // Zero-Xcode runtime Metal 4.1 compilation fallback (works on CLT-only macOS nodes!)
+            NSFileManager* fm = [NSFileManager defaultManager];
+            NSMutableArray<NSString*>* searchDirs = [NSMutableArray array];
+            const char* env_dir = getenv("MUSE_METAL_DIR");
+            if (env_dir && env_dir[0] != '\0') {
+                [searchDirs addObject:[NSString stringWithUTF8String:env_dir]];
+            }
+            if (metallib_path && metallib_path[0] != '\0') {
+                NSString* base = [[NSString stringWithUTF8String:metallib_path] stringByDeletingLastPathComponent];
+                [searchDirs addObject:[base stringByAppendingPathComponent:@"metal"]];
+                [searchDirs addObject:[[base stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"]];
+                [searchDirs addObject:[[[base stringByDeletingLastPathComponent] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"]];
+            }
+            [searchDirs addObject:@"metal"];
+            NSString* metalDir = nil;
+            for (NSString* cand in searchDirs) {
+                if ([fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = cand;
+                    break;
+                }
+            }
+            if (metalDir) {
+                NSString* commonSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                                encoding:NSUTF8StringEncoding error:&err];
+                static const char* kFiles[] = {
+                    "kernels_muse.metal",
+                    "kernels_gemv.metal",
+                    "kernels_prefill.metal",
+                    "kernels_vision.metal",
+                    "kernels_audio.metal",
+                    "kernels_draft.metal",
+                    "bench_hw.metal",
+                };
+                MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                opts.languageVersion = MTLLanguageVersion4_0;
+                if (@available(macOS 26.0, *)) {
+                    opts.languageVersion = (MTLLanguageVersion)0x40001; // Metal 4.1
+                }
+                opts.mathMode = MTLMathModeFast;
+                for (size_t fi = 0; fi < sizeof(kFiles) / sizeof(kFiles[0]); fi++) {
+                    NSString* fname = [NSString stringWithUTF8String:kFiles[fi]];
+                    NSString* fpath = [metalDir stringByAppendingPathComponent:fname];
+                    if (![fm fileExistsAtPath:fpath]) continue;
+                    NSString* src = [NSString stringWithContentsOfFile:fpath encoding:NSUTF8StringEncoding error:&err];
+                    if (!src) continue;
+                    NSString* clean = [src stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
+                    NSString* full = commonSrc ? [NSString stringWithFormat:@"%@\n%@\n", commonSrc, clean] : clean;
+                    NSError* cerr = nil;
+                    id<MTLLibrary> flib = [dev newLibraryWithSource:full options:opts error:&cerr];
+                    if (!flib) {
+                        fprintf(stderr, "[metal] Runtime Metal 4.1 compile failed for %s: %s\n",
+                                kFiles[fi], cerr ? cerr.localizedDescription.UTF8String : "unknown");
+                        [[NSProcessInfo processInfo] endActivity:latency_act];
+                        return nullptr;
+                    }
+                    if (!lib) {
+                        lib = flib;
+                    } else if (num_extra_libs < 8) {
+                        extra_libs[num_extra_libs++] = flib;
+                    }
+                }
+                if (lib) {
+                    fprintf(stderr, "[metal] Zero-Xcode runtime Metal 4.1 compiled %d shader libraries from '%s'\n",
+                            1 + num_extra_libs, metalDir.UTF8String);
+                }
+            }
+            if (!lib && metallib_path && metallib_path[0] != '\0') {
+                fprintf(stderr, "[metal] Failed to load or runtime-compile Metal 4.1 library '%s'\n", metallib_path);
+                [[NSProcessInfo processInfo] endActivity:latency_act];
                 return nullptr;
             }
         }
@@ -126,6 +213,9 @@ MMContext* mm_init(const char* metallib_path) {
         MMContext* ctx = new MMContext();
         ctx->device = dev;
         ctx->library = lib;
+        for (int i = 0; i < 8; i++) ctx->extra_libs[i] = extra_libs[i];
+        ctx->num_extra_libs = num_extra_libs;
+        ctx->latency_activity = latency_act;
         ctx->queue = queue;
         for (int i = 0; i < CMD_RING; i++) {
             ctx->allocators[i] = allocs[i];
@@ -176,6 +266,10 @@ void mm_residency_release(MMContext* ctx) {
             ctx->residency_dirty = false;
             ctx->residency = nil;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
     }
 }
 
@@ -192,6 +286,7 @@ void mm_destroy(MMContext* ctx) {
         ctx->residency = nil;
         ctx->listener = nil;
         ctx->event = nil;
+        for (int i = 0; i < 8; i++) ctx->extra_libs[i] = nil;
         ctx->library = nil;
         ctx->device = nil;
         delete ctx;
@@ -296,7 +391,11 @@ int mm_residency_commit(MMContext* ctx) {
 MMPipeline* mm_pipeline_create(MMContext* ctx, const char* fn_name) {
     if (!ctx || !ctx->library || !fn_name) return nullptr;
     @autoreleasepool {
-        id<MTLFunction> fn = [ctx->library newFunctionWithName:[NSString stringWithUTF8String:fn_name]];
+        NSString* nsName = [NSString stringWithUTF8String:fn_name];
+        id<MTLFunction> fn = [ctx->library newFunctionWithName:nsName];
+        for (int i = 0; !fn && i < ctx->num_extra_libs; i++) {
+            if (ctx->extra_libs[i]) fn = [ctx->extra_libs[i] newFunctionWithName:nsName];
+        }
         if (!fn) {
             fprintf(stderr, "[metal] Function '%s' not found in metallib\n", fn_name);
             return nullptr;

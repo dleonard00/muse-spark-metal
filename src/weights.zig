@@ -491,8 +491,12 @@ pub const ExpertWeights = struct {
     }
 
     pub fn reserveEx(plan: *BudgetPlan, fmt: WeightFormat, fused_gate_up: bool) void {
-        const E = constants.NUM_EXPERTS;
-        const I = constants.MOE_INTERMEDIATE_SIZE / 2; // 2048
+        reserveExEp(plan, fmt, fused_gate_up, false);
+    }
+
+    pub fn reserveExEp(plan: *BudgetPlan, fmt: WeightFormat, fused_gate_up: bool, ep_moe: bool) void {
+        const E = if (ep_moe) constants.NUM_EXPERTS / 2 else constants.NUM_EXPERTS;
+        const I = if (ep_moe) constants.MOE_INTERMEDIATE_SIZE else constants.MOE_INTERMEDIATE_SIZE / 2;
         const H = constants.MOE_HIDDEN_SIZE; // 4096
         if (fused_gate_up) {
             switch (fmt) {
@@ -550,8 +554,12 @@ pub const ExpertWeights = struct {
     }
 
     pub fn allocFromEx(arena: *GpuArena, fmt: WeightFormat, fused_gate_up: bool) ExpertWeights {
-        const E = constants.NUM_EXPERTS;
-        const I = constants.MOE_INTERMEDIATE_SIZE / 2;
+        return allocFromExEp(arena, fmt, fused_gate_up, false);
+    }
+
+    pub fn allocFromExEp(arena: *GpuArena, fmt: WeightFormat, fused_gate_up: bool, ep_moe: bool) ExpertWeights {
+        const E = if (ep_moe) constants.NUM_EXPERTS / 2 else constants.NUM_EXPERTS;
+        const I = if (ep_moe) constants.MOE_INTERMEDIATE_SIZE else constants.MOE_INTERMEDIATE_SIZE / 2;
         const H = constants.MOE_HIDDEN_SIZE;
         if (fused_gate_up) {
             return switch (fmt) {
@@ -730,6 +738,8 @@ pub const LoadOptions = struct {
     /// Phase 7A Lever P7-L3: co-locate each expert's `[gate; up]` weights & interleaved `uchar2` scales
     /// (0 B extra GPU RAM; default false preserves split memory layout for clean A/B comparison).
     fused_moe_gate_up: bool = false,
+    /// Move 37 Whole-Expert EP=2: each rank loads 128 whole interleaved experts (e_global = le*2 + rank, full I=4096).
+    ep_moe: bool = false,
     /// Optional cap on number of language layers to load (e.g. `2` for fast unit/integration tests).
     load_layer_limit: ?usize = null,
     /// Worker thread count for parallel `pread` + transform + quantization.
@@ -766,6 +776,7 @@ pub const ModelWeights = struct {
     precision: constants.PrecisionMode,
     shard_expert_projs: bool,
     fused_moe_gate_up: bool = false,
+    ep_moe: bool = false,
     num_loaded_layers: usize,
 
     embed_tokens: GpuSlice = GpuSlice.empty, // [202048, 8192] BF16 (replicated or rank-0)
@@ -869,10 +880,10 @@ pub fn planBudget(opts: LoadOptions) BudgetReport {
 
         // Routed experts: L0 & L61 follow `precision`, L1..L60 ALWAYS official NVFP4
         if (constants.isBf16ExpertLayer(l)) {
-            ExpertWeights.reserveEx(&plan, dense_fmt, opts.fused_moe_gate_up);
+            ExpertWeights.reserveExEp(&plan, dense_fmt, opts.fused_moe_gate_up, opts.ep_moe);
             rep.expert_bf16_layers_bytes += ExpertWeights.payloadBytes(dense_fmt);
         } else {
-            ExpertWeights.reserveEx(&plan, .nvfp4, opts.fused_moe_gate_up);
+            ExpertWeights.reserveExEp(&plan, .nvfp4, opts.fused_moe_gate_up, opts.ep_moe);
             rep.expert_nvfp4_layers_bytes += ExpertWeights.payloadBytes(.nvfp4);
         }
     }
@@ -991,9 +1002,9 @@ fn allocateWeightsLayout(weights: *ModelWeights, opts: LoadOptions) void {
         lw.post_expert_proj = LinearWeight.allocFrom(a, dense_fmt, post_exp_rows, MH);
 
         if (lw.is_bf16_expert_layer) {
-            lw.experts = ExpertWeights.allocFromEx(a, dense_fmt, opts.fused_moe_gate_up);
+            lw.experts = ExpertWeights.allocFromExEp(a, dense_fmt, opts.fused_moe_gate_up, opts.ep_moe);
         } else {
-            lw.experts = ExpertWeights.allocFromEx(a, .nvfp4, opts.fused_moe_gate_up);
+            lw.experts = ExpertWeights.allocFromExEp(a, .nvfp4, opts.fused_moe_gate_up, opts.ep_moe);
         }
     }
 
@@ -1772,6 +1783,254 @@ fn loadNvfp4ExpertsDown(
     }
 }
 
+/// Move 37 Whole-Expert EP=2: Loads full-width (I=4096) local experts `le in [e_start .. e_end)`
+/// where `e_global = le * 2 + rank` for BF16 expert layers (0 & 61). Zero strided slicing!
+fn loadBf16ExpertsGateUpEp(
+    store: *const st.SafetensorsStore,
+    layer: usize,
+    rank: u32,
+    e_start: usize,
+    e_end: usize,
+    exp: *const ExpertWeights,
+    scratch: []u8,
+) !void {
+    var name_buf: [128]u8 = undefined;
+    const info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer}) catch unreachable);
+    tiger.assertEq(st.DType, info.dtype, .BF16, "L0/L61 gate_up_proj must be BF16");
+    tiger.assertAlways(exp.fused_gate_up, "EP-MoE requires --fused-weights");
+
+    const I = constants.MOE_INTERMEDIATE_SIZE; // 4096 full width
+    const H = constants.MOE_HIDDEN_SIZE; // 4096
+    const row_bytes = H * 2; // 8 KiB
+    const half_bytes: usize = I * row_bytes; // 32 MiB (gate or up)
+    const expert_full_bytes: u64 = 2 * @as(u64, half_bytes); // 64 MiB
+
+    for (e_start..e_end) |le| {
+        const e_glob = le * 2 + @as(usize, rank);
+        const base = @as(u64, e_glob) * expert_full_bytes;
+        switch (exp.format) {
+            .bf16 => {
+                // Single contiguous 64 MiB read directly into GPU slab!
+                try store.readTensorRange(info, base, exp.gate_up_data.asBytes()[le * (2 * half_bytes) .. (le + 1) * (2 * half_bytes)]);
+            },
+            .nvfp4 => {
+                const packed_row = H / 2;
+                const scale_cols = H / constants.NVFP4_GROUP_SIZE;
+                const packed_exp = I * packed_row;
+                const scale_exp = I * scale_cols;
+                const gu_data = exp.gate_up_data.asBytes();
+                const gu_scale = exp.gate_up_scale.asBytes()[le * 2 * scale_exp .. (le + 1) * 2 * scale_exp];
+                const gu_s2 = exp.gate_up_scale2.asSlice(f32);
+                const strip_rows = I / 2; // 2048 rows = 16 MiB = WORKER_SCRATCH_BYTES
+                const strip_bytes = strip_rows * row_bytes;
+                var row_sc: [scale_cols]u8 = undefined;
+
+                var g_amax: f32 = 0.0;
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const m = bf16SliceAbsMax(@ptrCast(@alignCast(scratch[0..strip_bytes])));
+                    if (m > g_amax) g_amax = m;
+                }
+                const g_s2: f32 = if (g_amax == 0.0) 1.0 else g_amax / (6.0 * 448.0);
+                gu_s2[2 * le] = g_s2;
+                const g_data_dst = gu_data[(2 * le) * packed_exp .. (2 * le + 1) * packed_exp];
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const u16s: []const u16 = @ptrCast(@alignCast(scratch[0..strip_bytes]));
+                    for (0..strip_rows) |rr| {
+                        const r = st_i * strip_rows + rr;
+                        quantizeBf16RowsToNvfp4(u16s[rr * H .. (rr + 1) * H], g_data_dst[r * packed_row .. (r + 1) * packed_row], &row_sc, g_s2, 1, H);
+                        const sc_dst_row = gu_scale[r * 2 * scale_cols .. (r + 1) * 2 * scale_cols];
+                        for (0..scale_cols) |g| sc_dst_row[2 * g] = row_sc[g];
+                    }
+                }
+                var u_amax: f32 = 0.0;
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + half_bytes + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const m = bf16SliceAbsMax(@ptrCast(@alignCast(scratch[0..strip_bytes])));
+                    if (m > u_amax) u_amax = m;
+                }
+                const u_s2: f32 = if (u_amax == 0.0) 1.0 else u_amax / (6.0 * 448.0);
+                gu_s2[2 * le + 1] = u_s2;
+                const u_data_dst = gu_data[(2 * le + 1) * packed_exp .. (2 * le + 2) * packed_exp];
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + half_bytes + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const u16s: []const u16 = @ptrCast(@alignCast(scratch[0..strip_bytes]));
+                    for (0..strip_rows) |rr| {
+                        const r = st_i * strip_rows + rr;
+                        quantizeBf16RowsToNvfp4(u16s[rr * H .. (rr + 1) * H], u_data_dst[r * packed_row .. (r + 1) * packed_row], &row_sc, u_s2, 1, H);
+                        const sc_dst_row = gu_scale[r * 2 * scale_cols .. (r + 1) * 2 * scale_cols];
+                        for (0..scale_cols) |g| sc_dst_row[2 * g + 1] = row_sc[g];
+                    }
+                }
+            },
+            .fp8 => return error.UnsupportedFormat,
+        }
+    }
+}
+
+fn loadBf16ExpertsDownEp(
+    store: *const st.SafetensorsStore,
+    layer: usize,
+    rank: u32,
+    e_start: usize,
+    e_end: usize,
+    exp: *const ExpertWeights,
+    scratch: []u8,
+) !void {
+    var name_buf: [128]u8 = undefined;
+    const info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.down_proj", .{layer}) catch unreachable);
+    tiger.assertEq(st.DType, info.dtype, .BF16, "L0/L61 down_proj must be BF16");
+
+    const H = constants.MOE_HIDDEN_SIZE; // 4096
+    const I = constants.MOE_INTERMEDIATE_SIZE; // 4096 full width
+    const row_bytes = I * 2; // 8 KiB
+    const exp_bytes: usize = H * row_bytes; // 32 MiB
+
+    for (e_start..e_end) |le| {
+        const e_glob = le * 2 + @as(usize, rank);
+        const base = @as(u64, e_glob) * @as(u64, exp_bytes);
+        switch (exp.format) {
+            .bf16 => {
+                // Single contiguous 32 MiB read directly into GPU slab!
+                try store.readTensorRange(info, base, exp.down_data.asBytes()[le * exp_bytes .. (le + 1) * exp_bytes]);
+            },
+            .nvfp4 => {
+                const strip_rows = H / 2; // 2048 rows = 16 MiB
+                const strip_bytes = strip_rows * row_bytes;
+                const packed_row = I / 2;
+                const scale_cols = I / constants.NVFP4_GROUP_SIZE;
+                var amax: f32 = 0.0;
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const m = bf16SliceAbsMax(@ptrCast(@alignCast(scratch[0..strip_bytes])));
+                    if (m > amax) amax = m;
+                }
+                const s2: f32 = if (amax == 0.0) 1.0 else amax / (6.0 * 448.0);
+                exp.down_scale2.asSlice(f32)[le] = s2;
+                const d_dst = exp.down_data.asBytes()[le * H * packed_row .. (le + 1) * H * packed_row];
+                const s_dst = exp.down_scale.asBytes()[le * H * scale_cols .. (le + 1) * H * scale_cols];
+                for (0..2) |st_i| {
+                    try store.readTensorRange(info, base + @as(u64, st_i) * strip_bytes, scratch[0..strip_bytes]);
+                    const u16s: []const u16 = @ptrCast(@alignCast(scratch[0..strip_bytes]));
+                    quantizeBf16RowsToNvfp4(
+                        u16s,
+                        d_dst[st_i * strip_rows * packed_row .. (st_i + 1) * strip_rows * packed_row],
+                        s_dst[st_i * strip_rows * scale_cols .. (st_i + 1) * strip_rows * scale_cols],
+                        s2,
+                        strip_rows,
+                        I,
+                    );
+                }
+            },
+            .fp8 => return error.UnsupportedFormat,
+        }
+    }
+}
+
+fn loadNvfp4ExpertsGateUpEp(
+    store: *const st.SafetensorsStore,
+    layer: usize,
+    rank: u32,
+    e_start: usize,
+    e_end: usize,
+    exp: *const ExpertWeights,
+    scratch: []u8,
+) !void {
+    var name_buf: [128]u8 = undefined;
+    const w_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer}) catch unreachable);
+    const s_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj_weight_scale", .{layer}) catch unreachable);
+    tiger.assertEq(st.DType, w_info.dtype, .U8, "L1..60 gate_up_proj must be U8");
+    tiger.assertEq(st.DType, s_info.dtype, .F8_E4M3, "L1..60 gate_up_proj_weight_scale must be F8_E4M3");
+    tiger.assertAlways(exp.fused_gate_up, "EP-MoE requires --fused-weights");
+
+    const I = constants.MOE_INTERMEDIATE_SIZE; // 4096 full width
+    const packed_cols = constants.MOE_HIDDEN_SIZE / 2; // 2048 bytes/row
+    const scale_cols = constants.MOE_HIDDEN_SIZE / constants.NVFP4_GROUP_SIZE; // 256 bytes/row
+    const w_expert_bytes: usize = 2 * I * packed_cols; // 16 MiB contiguous [gate; up]!
+    const s_half_bytes: usize = I * scale_cols; // 1 MiB
+    const s_expert_bytes: usize = 2 * s_half_bytes; // 2 MiB
+
+    for (e_start..e_end) |le| {
+        const e_glob = le * 2 + @as(usize, rank);
+        try store.readTensorRange(
+            w_info,
+            @as(u64, e_glob) * @as(u64, w_expert_bytes),
+            exp.gate_up_data.asBytes()[le * w_expert_bytes .. (le + 1) * w_expert_bytes],
+        );
+        try store.readTensorRange(
+            s_info,
+            @as(u64, e_glob) * @as(u64, s_expert_bytes),
+            scratch[0..s_expert_bytes],
+        );
+        packInterleavedGateUpScales(
+            scratch[0..s_half_bytes],
+            scratch[s_half_bytes..s_expert_bytes],
+            exp.gate_up_scale.asBytes()[le * s_expert_bytes .. (le + 1) * s_expert_bytes],
+        );
+    }
+
+    if (e_start == 0) {
+        const s2_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.gate_up_proj_weight_scale_2", .{layer}) catch unreachable);
+        tiger.assertEq(st.DType, s2_info.dtype, .F32, "gate_up_proj_weight_scale_2 must be F32");
+        try store.readTensorFull(s2_info, scratch[0..s2_info.nbytes()]);
+        const src_f32: []const f32 = @ptrCast(@alignCast(scratch[0..s2_info.nbytes()]));
+        const gu_s2 = exp.gate_up_scale2.asSlice(f32);
+        const n_loc = constants.NUM_EXPERTS / 2;
+        if (s2_info.ndim == 2 and s2_info.shape[1] == 2) {
+            for (0..n_loc) |le| {
+                const eg = le * 2 + @as(usize, rank);
+                gu_s2[le * 2] = src_f32[eg * 2];
+                gu_s2[le * 2 + 1] = src_f32[eg * 2 + 1];
+            }
+        } else {
+            for (0..n_loc) |le| {
+                const eg = le * 2 + @as(usize, rank);
+                gu_s2[le * 2] = src_f32[eg];
+                gu_s2[le * 2 + 1] = src_f32[eg];
+            }
+        }
+    }
+}
+
+fn loadNvfp4ExpertsDownEp(
+    store: *const st.SafetensorsStore,
+    layer: usize,
+    rank: u32,
+    e_start: usize,
+    e_end: usize,
+    exp: *const ExpertWeights,
+    scratch: []u8,
+) !void {
+    var name_buf: [128]u8 = undefined;
+    const w_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.down_proj", .{layer}) catch unreachable);
+    const s_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.down_proj_weight_scale", .{layer}) catch unreachable);
+    tiger.assertEq(st.DType, w_info.dtype, .U8, "L1..60 down_proj must be U8");
+    tiger.assertEq(st.DType, s_info.dtype, .F8_E4M3, "L1..60 down_proj_weight_scale must be F8_E4M3");
+
+    const H = constants.MOE_HIDDEN_SIZE; // 4096 rows
+    const w_exp_full: usize = H * (constants.MOE_INTERMEDIATE_SIZE / 2); // 8 MiB contiguous!
+    const s_exp_full: usize = H * (constants.MOE_INTERMEDIATE_SIZE / constants.NVFP4_GROUP_SIZE); // 1 MiB contiguous!
+
+    for (e_start..e_end) |le| {
+        const e_glob = le * 2 + @as(usize, rank);
+        try store.readTensorRange(w_info, @as(u64, e_glob) * @as(u64, w_exp_full), exp.down_data.asBytes()[le * w_exp_full .. (le + 1) * w_exp_full]);
+        try store.readTensorRange(s_info, @as(u64, e_glob) * @as(u64, s_exp_full), exp.down_scale.asBytes()[le * s_exp_full .. (le + 1) * s_exp_full]);
+    }
+
+    if (e_start == 0) {
+        const s2_info = try store.getRequired(std.fmt.bufPrint(&name_buf, "model.language_model.layers.{d}.mlp.experts.down_proj_weight_scale_2", .{layer}) catch unreachable);
+        tiger.assertEq(st.DType, s2_info.dtype, .F32, "down_proj_weight_scale_2 must be F32");
+        try store.readTensorFull(s2_info, scratch[0..s2_info.nbytes()]);
+        const src_f32: []const f32 = @ptrCast(@alignCast(scratch[0..s2_info.nbytes()]));
+        const dst_f32 = exp.down_scale2.asSlice(f32);
+        const n_loc = constants.NUM_EXPERTS / 2;
+        for (0..n_loc) |le| {
+            dst_f32[le] = src_f32[le * 2 + @as(usize, rank)];
+        }
+    }
+}
+
 fn loadVisionLayer(store: *const st.SafetensorsStore, vl: usize, dst: *const VisionLayerWeights, scratch: []u8) !void {
     var name_buf: [128]u8 = undefined;
     const VH = constants.VISION_HIDDEN; // 1536
@@ -1952,7 +2211,13 @@ fn executeJob(shared: *const WorkerShared, job: LoadJob, scratch: []u8) !void {
         .experts_gate_up => {
             const l: usize = job.index;
             const lw = &weights.layers[l];
-            if (lw.is_bf16_expert_layer) {
+            if (opts.ep_moe) {
+                if (lw.is_bf16_expert_layer) {
+                    try loadBf16ExpertsGateUpEp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
+                } else {
+                    try loadNvfp4ExpertsGateUpEp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
+                }
+            } else if (lw.is_bf16_expert_layer) {
                 try loadBf16ExpertsGateUp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
             } else {
                 try loadNvfp4ExpertsGateUp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
@@ -1961,7 +2226,13 @@ fn executeJob(shared: *const WorkerShared, job: LoadJob, scratch: []u8) !void {
         .experts_down => {
             const l: usize = job.index;
             const lw = &weights.layers[l];
-            if (lw.is_bf16_expert_layer) {
+            if (opts.ep_moe) {
+                if (lw.is_bf16_expert_layer) {
+                    try loadBf16ExpertsDownEp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
+                } else {
+                    try loadNvfp4ExpertsDownEp(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
+                }
+            } else if (lw.is_bf16_expert_layer) {
                 try loadBf16ExpertsDown(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
             } else {
                 try loadNvfp4ExpertsDown(store, l, opts.rank, job.start, job.end, &lw.experts, scratch);
@@ -2083,6 +2354,7 @@ pub fn load(
         .precision = opts.precision,
         .shard_expert_projs = opts.shard_expert_projs,
         .fused_moe_gate_up = opts.fused_moe_gate_up,
+        .ep_moe = opts.ep_moe,
         .num_loaded_layers = report.num_layers,
     };
 
@@ -2122,13 +2394,14 @@ pub fn load(
         }
     }
 
-    // Split experts into 32-expert chunks (8 chunks/proj/layer) so even 2-layer loads saturate 16 threads!
-    const exp_chunk: usize = 32;
+    // Split experts into 8 parallel chunks/proj/layer across all 16 threads!
+    const total_local_exp: usize = if (opts.ep_moe) constants.NUM_EXPERTS / 2 else constants.NUM_EXPERTS;
+    const exp_chunk: usize = if (opts.ep_moe) 16 else 32;
     for (0..report.num_layers) |l| {
         try jobs.append(allocator, .{ .kind = .layer_dense, .index = @intCast(l) });
         var e: usize = 0;
-        while (e < constants.NUM_EXPERTS) : (e += exp_chunk) {
-            const e_end = @min(e + exp_chunk, constants.NUM_EXPERTS);
+        while (e < total_local_exp) : (e += exp_chunk) {
+            const e_end = @min(e + exp_chunk, total_local_exp);
             try jobs.append(allocator, .{ .kind = .experts_gate_up, .index = @intCast(l), .start = @intCast(e), .end = @intCast(e_end) });
             try jobs.append(allocator, .{ .kind = .experts_down, .index = @intCast(l), .start = @intCast(e), .end = @intCast(e_end) });
         }
